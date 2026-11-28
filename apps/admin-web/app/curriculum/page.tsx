@@ -13,6 +13,33 @@ type Textbook = {
   edition: string | null;
   units: Array<{ id: string; unitCode: string; title: string }>;
 };
+type TextbookDeletionImpact = {
+  textbook: Omit<Textbook, 'units'>;
+  confirmationTitle: string;
+  canDelete: boolean;
+  requiresEndActiveSessions: boolean;
+  blockers: string[];
+  warnings: string[];
+  counts: {
+    textbookUnits: number;
+    curriculumUnits: number;
+    sessions: number;
+    activeSessions: number;
+    mappings: number;
+    drafts: number;
+    versions: number;
+    audioClips: number;
+    knowledgeChunks: number;
+    vocabularyItems: number;
+    sentencePatterns: number;
+    clozeItems: number;
+    expressionTasks: number;
+    comprehensionItems: number;
+    learningItems: number;
+    textbookUnitMappings: number;
+  };
+  preserved: string[];
+};
 type Draft = {
   id: string;
   title: string;
@@ -87,6 +114,7 @@ export default function CurriculumPage() {
   const [generationDescription, setGenerationDescription] = useState('');
   const [generatedPackage, setGeneratedPackage] = useState('');
   const [textbook, setTextbook] = useState({ publisher: '', publicationYear: new Date().getFullYear(), grade: '', title: '', edition: '' });
+  const [deletingTextbookId, setDeletingTextbookId] = useState('');
   const [draft, setDraft] = useState({ title: '', level: 'pre-A', outline: '', objectives: '', words: '', textbookId: '', textbookUnitId: '' });
   const [wordListText, setWordListText] = useState('');
   const [reviewFilter, setReviewFilter] = useState({ level: '', textbookId: '', textbookUnitId: '', status: '', source: 'textbook', q: '' });
@@ -151,6 +179,41 @@ export default function CurriculumPage() {
       setTextbook({ publisher: '', publicationYear: new Date().getFullYear(), grade: '', title: '', edition: '' });
       await load(); setMessage('教材版本已保存。');
     } catch (error) { setMessage(error instanceof Error ? error.message : '保存失败'); } finally { setBusy(false); }
+  }
+  async function deleteTextbook(book: Textbook) {
+    if (busy || deletingTextbookId) return;
+    setDeletingTextbookId(book.id);
+    setBusy(true);
+    try {
+      const impact = await request(`/api/v1/admin/curriculum/textbooks/${book.id}/deletion-impact`) as TextbookDeletionImpact;
+      if (!impact.canDelete) {
+        setMessage(impact.blockers.join(' '));
+        return;
+      }
+      const summary = [
+        `即将删除整本教材：${impact.confirmationTitle}`,
+        `教材单元 ${impact.counts.textbookUnits} 个，已发布课程单元 ${impact.counts.curriculumUnits} 个，语音片段 ${impact.counts.audioClips} 条，知识库分块 ${impact.counts.knowledgeChunks} 个。`,
+        `课程草稿 ${impact.counts.drafts} 个，学生当前教材映射 ${impact.counts.mappings} 个。`,
+        impact.counts.activeSessions ? `进行中的课堂 ${impact.counts.activeSessions} 个将被结束（学习证据保留）。` : '',
+        ...impact.warnings,
+        '此操作不可撤销。',
+      ].filter(Boolean).join('\n');
+      if (!window.confirm(summary)) return;
+      const typed = window.prompt(`请输入教材名称「${impact.confirmationTitle}」以确认删除：`);
+      if (typed === null) return;
+      if (typed.trim() !== impact.confirmationTitle) {
+        setMessage('输入的教材名称不一致，未执行删除。');
+        return;
+      }
+      const result = await request(`/api/v1/admin/curriculum/textbooks/${book.id}`, {
+        method: 'DELETE',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ confirmTitle: typed.trim(), endActiveSessions: impact.counts.activeSessions > 0 }),
+      });
+      await load();
+      setMessage(`已删除整本教材「${result.textbook.title || impact.confirmationTitle}」；课程单元 ${result.deleted.curriculumUnits} 个，结束课堂 ${result.endedActiveSessions} 个，清除学生教材映射 ${result.clearedMappings} 个。学习历史已保留。`);
+    } catch (error) { setMessage(error instanceof Error ? error.message : '删除教材失败'); }
+    finally { setDeletingTextbookId(''); setBusy(false); }
   }
   async function createDraft() {
     setBusy(true);
@@ -419,7 +482,7 @@ export default function CurriculumPage() {
         <label>版本<input value={textbook.edition} onChange={(e) => setTextbook({ ...textbook, edition: e.target.value })} placeholder="上册/修订版" /></label>
       </div>
       <button disabled={busy || !textbook.publisher || !textbook.grade} onClick={() => void createTextbook()}>保存教材版本</button>
-      <div className="benchmark-list">{textbooks.map((book) => <div className="helper" key={book.id}><strong>{book.publisher}</strong> · {book.publicationYear} · {book.grade} · {book.title || '未命名'} {book.edition || ''} · 单元 {book.units.length}</div>)}</div>
+      <div className="benchmark-list">{textbooks.map((book) => <div className="helper" key={book.id} style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 12 }}><span><strong>{book.publisher}</strong> · {book.publicationYear} · {book.grade} · {book.title || '未命名'} {book.edition || ''} · 单元 {book.units.length}</span><button className="secondary" disabled={busy || Boolean(deletingTextbookId)} title="删除整本教材及其课程内容；保留学习历史" onClick={() => void deleteTextbook(book)}>{deletingTextbookId === book.id ? '删除中…' : '删除整本'}</button></div>)}</div>
     </section>
     <TextbookUnitPanel textbooks={textbooks} onMessage={setMessage} />
     <section className="panel" style={{ marginTop: 24 }}>

@@ -1,4 +1,4 @@
-import { BadRequestException, Body, ConflictException, Controller, Delete, Get, Headers, InternalServerErrorException, NotFoundException, Optional, Param, Post, Put, Query, Res, UploadedFile, UseInterceptors } from '@nestjs/common';
+import { BadRequestException, Body, ConflictException, Controller, Delete, Get, Headers, InternalServerErrorException, Logger, NotFoundException, Optional, Param, Post, Put, Query, Res, UploadedFile, UseInterceptors } from '@nestjs/common';
 import { FileInterceptor } from '@nestjs/platform-express';
 import type { Response } from 'express';
 import { ModelRouterImpl } from '@alg/model-router';
@@ -40,6 +40,7 @@ import {
   upsertVocabularyItems,
 } from './curriculum-publish';
 import { persistCachedImage } from '../media/image-cache.service';
+import { buildTextbookDeletionPlan, deleteTextbookContent, textbookDeletionImpact } from './textbook-deletion';
 
 const levelSchema = z.string().trim().min(1).max(24);
 const textbookSchema = z.object({
@@ -48,6 +49,10 @@ const textbookSchema = z.object({
   grade: z.string().trim().min(1).max(80),
   title: z.string().trim().max(200).optional(),
   edition: z.string().trim().max(120).optional(),
+});
+const textbookDeletionSchema = z.object({
+  confirmTitle: z.string().trim().min(1).max(200),
+  endActiveSessions: z.boolean().default(false),
 });
 const unitSchema = z.object({
   unitCode: z.string().trim().min(1).max(40),
@@ -265,6 +270,8 @@ type LessonContentInput = z.infer<typeof lessonContentSchema>;
 
 @Controller('api/v1/admin/curriculum')
 export class CurriculumAdminController {
+  private readonly logger = new Logger(CurriculumAdminController.name);
+
   constructor(
     private readonly prisma: PrismaService,
     private readonly configs: ProviderConfigService,
@@ -712,6 +719,54 @@ export class CurriculumAdminController {
         edition: parsed.data.edition || null,
       },
     });
+  }
+
+  /** 删除前预览：返回关联课程、草稿、学生映射和进行中课堂，不写数据库。 */
+  @Get('textbooks/:textbookId/deletion-impact')
+  async getTextbookDeletionImpact(
+    @Headers('cookie') cookie: string | undefined,
+    @Param('textbookId') textbookId: string,
+  ) {
+    this.authorize(cookie);
+    if (!z.string().uuid().safeParse(textbookId).success) throw new BadRequestException('textbookId 格式不正确');
+    const plan = await this.prisma.$transaction(
+      (tx) => buildTextbookDeletionPlan(tx, textbookId),
+      { isolationLevel: 'Serializable' },
+    );
+    if (!plan) throw new NotFoundException('教材不存在');
+    return textbookDeletionImpact(plan);
+  }
+
+  /**
+   * 删除整本教材。
+   * 必须精确输入教材名称；有进行中课堂时还需显式 endActiveSessions=true。
+   * 学习证据和已完成课堂历史保留，只结束进行中的课堂。
+   */
+  @Delete('textbooks/:textbookId')
+  async deleteTextbook(
+    @Headers('cookie') cookie: string | undefined,
+    @Param('textbookId') textbookId: string,
+    @Body() body: unknown,
+  ) {
+    const reviewer = this.adminAuth.resolveRequest({ headers: { cookie } });
+    if (!z.string().uuid().safeParse(textbookId).success) throw new BadRequestException('textbookId 格式不正确');
+    const parsed = textbookDeletionSchema.safeParse(body);
+    if (!parsed.success) throw new BadRequestException(parsed.error.flatten());
+
+    const result = await this.prisma.$transaction(async (tx) => {
+      const plan = await buildTextbookDeletionPlan(tx, textbookId);
+      if (!plan) throw new NotFoundException('教材不存在');
+      if (parsed.data.confirmTitle.trim() !== plan.confirmationTitle) {
+        throw new BadRequestException(`确认名称不一致，请输入「${plan.confirmationTitle}」`);
+      }
+      return deleteTextbookContent(tx, plan, { endActiveSessions: parsed.data.endActiveSessions });
+    }, { isolationLevel: 'Serializable' });
+
+    this.logger.warn(
+      `管理员 ${reviewer} 删除整本教材「${result.textbook.id} / ${result.textbook.publisher} ${result.textbook.grade}」；` +
+      `课程单元=${result.deleted.curriculumUnits}，结束课堂=${result.endedActiveSessions}，清除映射=${result.clearedMappings}`,
+    );
+    return result;
   }
 
   @Post('textbooks/:textbookId/units')
