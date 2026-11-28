@@ -687,6 +687,18 @@ Rerank 暂不加入模型接入页。当前课程与交互记忆规模较小，�
 
 **影响：** 纯文档提交（`docs/` 下文件或任意 `.md`/`.mdx`）不再触发四套镜像重建；非文档提交、multi-commit push、merge、无基线或分类器异常时仍按原路径构建。门禁依赖 GitHub API 与 `actions: read` 权限；GitHub API 行为或 300 文件上限变化时需复核。`docs/deployment/README.md` 已同步门禁说明；后续修改条件需同时更新本条、工作流和该文档，并重新做真实运行验证。
 
+### D-036 发音评测模型预热：用 App 启动信号异步唤醒，复用公开课程音频
+
+**日期：** 2026-11-29
+
+**决定：** 服务端把带认证的 `GET /api/v1/user/dashboard`（App 冷启动）和 `POST /api/v1/lessons/start`（开课）作为启动信号，异步触发一次发音评测预热。预热只选择 `curriculum_audio_clips` 中 `kind=sentence`、`status=ready`、`speedTier=normal` 的公开课程音频，进程内 5 分钟冷却并合并并发触发；不阻塞原请求，不写学习证据，不写用户 usage ledger，Router 为 `L0`/Mock 时跳过。
+
+**实测依据：** 同一段公开课程音频连续调用魔搭 `/assess`，冷启动 32,650 ms，紧接着第二次 1,755 ms；首句延迟来自远端模型冷启动。
+
+**被放弃的方案：** 为预热新增 Android 版本或公开 beacon 接口；每次 dashboard 都调用供应商；用儿童录音做预热；把预热计入学习者用量；等待预热完成后再返回 dashboard / 开课。
+
+**影响：** 预热是平台运维成本，不改变 Router 对真实课堂请求的选择；失败只记日志。多副本各自冷却，且“App 启动”只能由 dashboard 请求推断，不是操作系统进程事件；模型驻留与供应商调度仍需生产实测。详见 `docs/pronunciation-warmup.md`。
+
 **实测验证（2026-11-26）：**
 
 | 提交 | 变更范围 | CI | Docker | 结论 |

@@ -27,6 +27,7 @@ import {
 } from './speech/speech.controller';
 import { TtsCacheAdminController } from './speech/tts-cache-admin.controller';
 import { TtsCacheMaintenanceService } from './speech/tts-cache-maintenance.service';
+import { PronunciationWarmupService } from './speech/pronunciation-warmup.service';
 import { PregenerationIndexService } from './speech/pregeneration-index.service';
 import { MediaController } from './media/media.controller';
 import { ImageCacheService } from './media/image-cache.service';
@@ -128,7 +129,8 @@ import { ReplayModule } from './replay/replay.module';
     OrchestratorService,
     SpeechQuotaService,
     TtsCacheMaintenanceService,
-  PregenerationIndexService,
+    PronunciationWarmupService,
+    PregenerationIndexService,
     UsageCostService,
     UsageBudgetService,
     RoutingConfigService,

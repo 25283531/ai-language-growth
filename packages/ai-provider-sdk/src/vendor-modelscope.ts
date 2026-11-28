@@ -193,6 +193,9 @@ export class ModelScopeAssessAdapter implements PronunciationAdapter {
     ...DEFAULT_CAPABILITIES,
     supportsPhonemeAssessment: true,
     supportsSyllableAssessment: false,
+    // 远端 Voice Studio 的 assess 模型冷启动实测可达 30 秒；
+    // 允许 Gateway 用公开课程音频做一次异步预热。
+    supportsWarmup: true,
   };
   readonly pricing: ProviderPricing;
 

@@ -136,6 +136,7 @@ jobs:
             services/backend/test/tts-language-speed.test.ts \
             services/backend/test/tts-pregeneration.test.ts \
             services/backend/test/pronunciation-coach.test.ts \
+            services/backend/test/pronunciation-warmup.test.ts \
             services/backend/test/passage-practice.test.ts \
             services/backend/test/cloze.service.test.ts \
             services/backend/test/scenario-baseline.test.ts \

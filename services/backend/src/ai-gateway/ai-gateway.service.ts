@@ -1023,6 +1023,48 @@ export class AiGatewayService implements AiGateway, OnModuleInit {
     return outcome.result;
   }
 
+  /**
+   * 发音评测预热。
+   *
+   * 只调用当前发音路由的首个适配器，不进入降级链，也不写 usage ledger：
+   * 预热是平台维持远端模型热度的运维动作，不是某个孩子的学习调用。
+   * 失败只返回 warmed=false，绝不影响课堂请求。
+   */
+  async warmPronunciation(
+    request: PronunciationRequest,
+    decision: RoutingDecision,
+  ): Promise<{ warmed: boolean; providerAlias?: string; latencyMs?: number }> {
+    if (decision.level === 'L0' || decision.providerAlias.startsWith('mock_')) {
+      return { warmed: false };
+    }
+    // 选当前发音候选里第一个声明支持预热的适配器；不改变 Router 的优先级，
+    // 只是跳过不支持预热的供应商。
+    const aliases = this.pronunciationCandidates.length
+      ? this.pronunciationCandidates
+      : [decision.providerAlias];
+    const adapter = aliases
+      .map((alias) => this.registry.get<PronunciationRequest, PronunciationResponse>('pronunciation', alias))
+      .find((candidate) => candidate?.capabilities.supportsWarmup);
+    if (!adapter) return { warmed: false };
+    const started = Date.now();
+    try {
+      const result = await adapter.invoke({
+        ...request,
+        timeoutMs: request.timeoutMs ?? 120000,
+      });
+      return {
+        warmed: true,
+        providerAlias: result.providerAlias,
+        latencyMs: result.latencyMs ?? Date.now() - started,
+      };
+    } catch (error) {
+      this.logger.warn(
+        `发音评测预热失败：${error instanceof Error ? error.message : String(error)}`,
+      );
+      return { warmed: false };
+    }
+  }
+
   // ——————————————————— 降级链 ———————————————————
 
   /**

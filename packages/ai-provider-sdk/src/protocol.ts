@@ -34,6 +34,11 @@ export interface ProviderCapabilities {
   supportsPhonemeAssessment?: boolean;
   /** 是否支持音节级发音评估 */
   supportsSyllableAssessment?: boolean;
+  /**
+   * 是否支持主动预热。
+   * 只对存在远端模型冷启动的适配器声明；Gateway 不会把预热当成一次学习用量。
+   */
+  supportsWarmup?: boolean;
 }
 
 /** 单个服务类型的适配器。 */

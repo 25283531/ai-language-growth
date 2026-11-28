@@ -15,6 +15,7 @@ import { AppModule } from './app.module';
 import { assertLiveProviderConfig } from '@alg/ai-provider-sdk';
 import { loadConfig } from './config/config.module';
 import { AdminAuthService } from './auth/admin-auth.service';
+import { PronunciationWarmupService } from './speech/pronunciation-warmup.service';
 
 async function bootstrap(): Promise<void> {
   // live 模式下配置漏填必须立刻失败，不能等到运行期静默回落 Mock
@@ -70,6 +71,21 @@ async function bootstrap(): Promise<void> {
       const status = error instanceof UnauthorizedException ? 401 : 503;
       response.status(status).json({ message: error instanceof Error ? error.message : '管理后台未授权' });
     }
+  });
+
+  // App 冷启动会先取 dashboard，开课会先打 lessons/start；两者都比第一句跟读早。
+  // 只登记一次异步预热，不等待供应商，也不阻塞这两个接口的响应。
+  const pronunciationWarmup = app.get(PronunciationWarmupService);
+  app.use((request: Request, _response: Response, next: NextFunction) => {
+    const isDashboard = request.method === 'GET' && request.path === '/api/v1/user/dashboard';
+    const isLessonStart = request.method === 'POST' && request.path === '/api/v1/lessons/start';
+    if (isDashboard || isLessonStart) {
+      // 未带认证信息的公网探测不触发供应商调用。
+      if (request.headers.authorization || request.headers.cookie) {
+        void pronunciationWarmup.trigger(isDashboard ? 'app_launch' : 'lesson_start');
+      }
+    }
+    next();
   });
 
   await app.listen(config.port, '0.0.0.0');
