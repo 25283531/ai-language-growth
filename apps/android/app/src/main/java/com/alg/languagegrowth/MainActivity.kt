@@ -319,6 +319,10 @@ private fun GrowthApp(
     var currentPassword by remember { mutableStateOf("") }
     var newPassword by remember { mutableStateOf("") }
     var selectedTextbook by remember { mutableStateOf("") }
+    // 教材保存的反馈必须跟着“保存教材”按钮走：个人页很长，底部状态条在
+    // 真机上通常已经在屏幕外，用户会以为点击没有生效。
+    var textbookSaving by remember { mutableStateOf(false) }
+    var textbookStatus by remember { mutableStateOf("") }
     var verificationCode by remember { mutableStateOf("") }
 
     fun base(): String {
@@ -1091,7 +1095,7 @@ private fun GrowthApp(
         Scaffold(
             containerColor = Color.Transparent,
             bottomBar = {
-                if (screen == "tabs") GrowthNavBar(tab) { tab = it; pageStatus = "" }
+                if (screen == "tabs") GrowthNavBar(tab) { tab = it; pageStatus = ""; textbookStatus = "" }
             },
         ) { inset ->
             Column(
@@ -1514,7 +1518,8 @@ private fun GrowthApp(
                         else -> ProfileScreen(
                             dashboard, editName, { editName = it }, avatarUrl, { avatarUrl = it },
                             currentPassword, { currentPassword = it }, newPassword, { newPassword = it },
-                            selectedTextbook, { selectedTextbook = it }, emailVerified,
+                            selectedTextbook, { selectedTextbook = it; textbookStatus = "" },
+                            textbookSaving, textbookStatus, emailVerified,
                             verificationCode, { verificationCode = it.filter(Char::isDigit).take(6) },
                             pageStatus, childTheme, onTheme,
                             onSaveProfile = {
@@ -1547,12 +1552,24 @@ private fun GrowthApp(
                             },
                             onTextbook = {
                                 scope.launch {
-                                    busy = true
+                                    if (textbookSaving) return@launch
+                                    textbookSaving = true
+                                    textbookStatus = ""
                                     try {
-                                        withContext(Dispatchers.IO) { http(base(), "/user/textbook", "PUT", JSONObject().put("textbookId", selectedTextbook), token()) }
-                                        fetchDashboard()
-                                        pageStatus = "教材已更新"
-                                    } catch (e: Exception) { pageStatus = e.message ?: "教材更新失败" } finally { busy = false }
+                                        withContext(Dispatchers.IO) {
+                                            http(base(), "/user/textbook", "PUT", JSONObject().put("textbookId", selectedTextbook), token())
+                                        }
+                                        // 保存本身已经成功；刷新仪表盘失败只影响当前页的课文
+                                        // 预览，不能再把整次保存报成失败。
+                                        textbookStatus = "教材已保存"
+                                        runCatching { fetchDashboard() }.onFailure {
+                                            textbookStatus = "教材已保存，学习资料暂未刷新，请稍后重新打开“我的”"
+                                        }
+                                    } catch (e: Exception) {
+                                        textbookStatus = "保存失败：${e.message ?: "请稍后重试"}"
+                                    } finally {
+                                        textbookSaving = false
+                                    }
                                 }
                             },
                             onVerify = {
@@ -3009,7 +3026,8 @@ private fun ParentAreaCard(
 private fun ProfileScreen(
     data: JSONObject?, name: String, onName: (String) -> Unit, avatar: String, onAvatar: (String) -> Unit,
     currentPassword: String, onCurrentPassword: (String) -> Unit, newPassword: String, onNewPassword: (String) -> Unit,
-    selectedTextbook: String, onSelectedTextbook: (String) -> Unit, emailVerified: Boolean,
+    selectedTextbook: String, onSelectedTextbook: (String) -> Unit,
+    textbookSaving: Boolean, textbookStatus: String, emailVerified: Boolean,
     code: String, onCode: (String) -> Unit, status: String, childTheme: Boolean, onTheme: (Boolean) -> Unit,
     onSaveProfile: () -> Unit, onPassword: () -> Unit, onTextbook: () -> Unit,
     onVerify: () -> Unit, onSendVerification: () -> Unit, onPrivacy: () -> Unit, onTerms: () -> Unit,
@@ -3052,6 +3070,12 @@ private fun ProfileScreen(
     val stageProfile = remember(data) { parseStageProfile(data?.optJSONObject("stageProfile")) }
     val textbookLabels = (0 until (textbooks?.length() ?: 0)).mapNotNull { index ->
         textbooks?.optJSONObject(index)?.let { it.optString("id") to "${it.optString("publisher")} · ${it.optInt("publicationYear")} · ${it.optString("grade")} ${it.optString("title")}" }
+    }
+
+    // 页面重新进入时用服务端当前映射回填，避免“明明保存过却仍显示选择教材”。
+    LaunchedEffect(data) {
+        val savedId = data?.optJSONObject("textbook")?.optString("textbookId").orEmpty()
+        if (selectedTextbook.isBlank() && savedId.isNotBlank()) onSelectedTextbook(savedId)
     }
 
     var profilePanelOpen by remember { mutableStateOf(false) }
@@ -3151,7 +3175,14 @@ private fun ProfileScreen(
                 }
             }
         }
-        GrowthPrimaryButton("保存教材", onTextbook, enabled = selectedTextbook.isNotBlank(), emoji = "📌")
+        GrowthPrimaryButton(
+            if (textbookSaving) "正在保存…" else "保存教材",
+            onTextbook,
+            enabled = selectedTextbook.isNotBlank(),
+            busy = textbookSaving,
+            emoji = "📌",
+        )
+        if (textbookStatus.isNotBlank()) GrowthStatusPill(textbookStatus)
     }
 
     ParentAreaCard(
