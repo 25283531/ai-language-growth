@@ -35,6 +35,7 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import org.json.JSONObject
 import java.io.File
+import kotlin.math.floor
 import kotlin.math.roundToInt
 
 /**
@@ -47,6 +48,12 @@ import kotlin.math.roundToInt
  */
 internal const val LESSON_PASS_SCORE = 50.0
 internal const val WORD_PASS_REQUIRED = 3
+/** 每节课最多跳过的分句比例；向下取整，绝不突破 30%。 */
+internal const val LESSON_SKIP_RATIO = 0.30
+
+/** 本课最多可跳过几句；不足 4 句时返回 0，必须全部跟读。 */
+internal fun maxSkippableSentences(sentenceCount: Int): Int =
+    if (sentenceCount <= 0) 0 else floor(sentenceCount * LESSON_SKIP_RATIO).toInt()
 
 internal enum class LessonStage { WORDS, PASSAGE, SENTENCE, GRAMMAR, COMPREHENSION, CLOZE, EXPRESSION, FINISH }
 
@@ -55,6 +62,10 @@ internal data class LessonFlowState(
     val sentenceIndex: Int = 0,
     val wordIndex: Int = 0,
     val wordPasses: Int = 0,
+    /** 本课已暂时跳过的分句 id；用于计数和 30% 上限。 */
+    val skippedSentenceIds: List<String> = emptyList(),
+    /** 被跳过句子对应的教材 learning_items 主键；结课时交给服务端排复习。 */
+    val skippedLearningItemIds: List<String> = emptyList(),
 )
 
 /** 完形练习的界面状态与回调；由课堂宿主（MainActivity）持有，流里只负责展示。 */
@@ -102,6 +113,33 @@ internal fun LessonFlowState.afterSentenceScore(
     val next = sentenceIndex + 1
     if (next < sentenceCount) return copy(sentenceIndex = next)
     return copy(stage = LessonStage.GRAMMAR, wordPasses = 0)
+}
+
+/** 跳过当前句：记录分句与教材条目 id 后前进；最后一句跳过后进入语法讲解。 */
+internal fun LessonFlowState.skipCurrentSentence(
+    sentenceId: String,
+    learningItemId: String,
+    sentenceCount: Int,
+): LessonFlowState {
+    if (sentenceId.isBlank() || skippedSentenceIds.contains(sentenceId)) return this
+    // 纯状态层也守住 30% 上限，避免只靠按钮禁用而被其他入口绕过。
+    if (skippedSentenceIds.size >= maxSkippableSentences(sentenceCount)) return this
+    val recorded = copy(
+        skippedSentenceIds = skippedSentenceIds + sentenceId,
+        skippedLearningItemIds = if (
+            learningItemId.isBlank() || skippedLearningItemIds.contains(learningItemId)
+        ) {
+            skippedLearningItemIds
+        } else {
+            skippedLearningItemIds + learningItemId
+        },
+    )
+    val next = sentenceIndex + 1
+    return if (next < sentenceCount) {
+        recorded.copy(sentenceIndex = next)
+    } else {
+        recorded.copy(stage = LessonStage.GRAMMAR, wordPasses = 0)
+    }
 }
 
 /** 单词过关一次；同一个词累计到 3 次后由 [advanceWord] 翻到下ー个词，最后一个词学完进课文。 */
@@ -211,7 +249,7 @@ internal fun LessonFlowHost(
     onEnterComprehension: () -> Unit,
     onEnterCloze: () -> Unit,
     onEnterExpression: () -> Unit,
-    onComplete: () -> Unit,
+    onComplete: (List<String>) -> Unit,
     onExit: () -> Unit,
 ) {
     val sentences = passage.sentences
@@ -227,6 +265,8 @@ internal fun LessonFlowHost(
         )
     }
     val scope = rememberCoroutineScope()
+    val maxSkips = maxSkippableSentences(sentences.size)
+    val skippedCount = state.skippedSentenceIds.size
 
     var recording by remember { mutableStateOf(false) }
     var scoring by remember { mutableStateOf(false) }
@@ -396,6 +436,21 @@ internal fun LessonFlowHost(
                     onAdvance = {
                         state = state.afterSentenceScore(clearedScore, sentences.size)
                     },
+                    canSkip = skippedCount < maxSkips && !scoring && !recording,
+                    skipHint = if (maxSkips == 0) {
+                        "本课句子少于 4 句，需要全部跟读。"
+                    } else {
+                        "本课最多可跳过 $maxSkips 句，已跳过 $skippedCount 句。"
+                    },
+                    onSkip = {
+                        stopAudio()
+                        state = state.skipCurrentSentence(
+                            sentence.id,
+                            sentence.learningItemId,
+                            sentences.size,
+                        )
+                        resetAttempts()
+                    },
                     onBegin = beginHold,
                     onEnd = endHold,
                 )
@@ -499,9 +554,11 @@ internal fun LessonFlowHost(
         )
 
         LessonStage.FINISH -> FinishPage(
+            skippedCount = skippedCount,
+            reviewCount = state.skippedLearningItemIds.size,
             onFinish = {
                 stopAudio()
-                onComplete()
+                onComplete(state.skippedLearningItemIds)
             },
         )
     }
@@ -601,7 +658,10 @@ private fun SentencePage(
     passed: Boolean,
     canAdvance: Boolean,
     advanceLabel: String,
+    canSkip: Boolean,
+    skipHint: String,
     onAdvance: () -> Unit,
+    onSkip: () -> Unit,
     onPlay: (Boolean) -> Unit,
     onBegin: () -> Unit,
     onEnd: () -> Unit,
@@ -661,6 +721,16 @@ private fun SentencePage(
         } else {
             Text(
                 "这句超过 50 分才能继续。",
+                style = MaterialTheme.typography.bodySmall,
+                color = GrowthColors.InkSoft,
+            )
+            GrowthSecondaryButton(
+                "暂时跳过该句",
+                onSkip,
+                enabled = canSkip,
+            )
+            Text(
+                skipHint,
                 style = MaterialTheme.typography.bodySmall,
                 color = GrowthColors.InkSoft,
             )
@@ -1044,7 +1114,7 @@ internal fun ExpressionScreen(
 }
 
 @Composable
-private fun FinishPage(onFinish: () -> Unit) {
+private fun FinishPage(skippedCount: Int, reviewCount: Int, onFinish: () -> Unit) {
     GrowthCard(
         modifier = Modifier.fillMaxWidth(),
         fill = GrowthColors.SunWash,
@@ -1056,6 +1126,17 @@ private fun FinishPage(onFinish: () -> Unit) {
             style = MaterialTheme.typography.bodyMedium,
             color = GrowthColors.InkSoft,
         )
+        if (skippedCount > 0) {
+            Text(
+                if (reviewCount >= skippedCount) {
+                    "有 $skippedCount 句暂时跳过，已加入下一次复习，不会丢。"
+                } else {
+                    "有 $skippedCount 句暂时跳过，其中 $reviewCount 句已加入复习。"
+                },
+                style = MaterialTheme.typography.bodyMedium,
+                color = GrowthColors.PrimaryDeep,
+            )
+        }
         Text(
             "点下面的按钮结束本节课。",
             style = MaterialTheme.typography.bodySmall,

@@ -236,6 +236,22 @@ describe('签名型 TTS 适配器', () => {
     );
   });
 
+  it('中英混排逐段请求，英文段使用英文主语言，缩写不被拆开', async () => {
+    const bodies: Array<Record<string, unknown>> = [];
+    stubFetch((init) => {
+      bodies.push(JSON.parse(String(init?.body)) as Record<string, unknown>);
+      return jsonResponse({ Response: { Audio: mp3Bytes().toString('base64') } });
+    });
+    await new SignedJsonTtsAdapter(adapterOptions({ primaryLanguage: 1 })).invoke(
+      request("听一听。They're here. I'll go."),
+    );
+
+    assert.equal(bodies.length, 2);
+    assert.equal(bodies[0]!.PrimaryLanguage, 1);
+    assert.equal(bodies[1]!.PrimaryLanguage, 2);
+    assert.match(String(bodies[1]!.Text), /They're here\. I'll go\./);
+  });
+
   it('纯英文缩写强制英文主语言，避免撇号处被中文分词切开', async () => {
     let body: Record<string, unknown> = {};
     stubFetch((init) => {

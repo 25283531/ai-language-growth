@@ -376,6 +376,8 @@ export type LessonStartResponse = z.infer<typeof lessonStartResponseSchema>;
 /** 结课请求与响应。 */
 export const lessonFinishRequestSchema = z.object({
   learnerId: z.string(),
+  /** 本课暂时跳过的分句 learning_item id；结课时排入后续复习。 */
+  skippedLearningItemIds: z.array(z.string().min(1).max(64)).max(50).optional(),
 });
 
 export type LessonFinishRequest = z.infer<typeof lessonFinishRequestSchema>;

@@ -1239,12 +1239,16 @@ private fun GrowthApp(
                         else -> GrowthPageHeader("我的账户", "由监护人协助设置", "👤")
                     }
                     /** 结课：调用后端结课接口，清空本节上下文并报喜。新老流程共用。 */
-                    fun finishCurrentLesson() {
+                    fun finishCurrentLesson(skippedLearningItemIds: List<String> = emptyList()) {
                         scope.launch {
                             busy = true
                             try {
                                 withContext(Dispatchers.IO) {
-                                    http(base(), "/lessons/${lessonSessionId}/finish", "POST", JSONObject().put("learnerId", learnerId), token())
+                                    val body = JSONObject().put("learnerId", learnerId)
+                                    if (skippedLearningItemIds.isNotEmpty()) {
+                                        body.put("skippedLearningItemIds", org.json.JSONArray(skippedLearningItemIds))
+                                    }
+                                    http(base(), "/lessons/${lessonSessionId}/finish", "POST", body, token())
                                 }
                                 // 结课成功就回到学习入口（directive 置空），孩子可以直接开始下一课。
                                 val finishedDirective = directive
@@ -1389,8 +1393,8 @@ private fun GrowthApp(
                                         loadCloze(0)
                                     },
                                     onEnterExpression = { loadExpression() },
-                                    onComplete = {
-                                        finishCurrentLesson()
+                                    onComplete = { skipped ->
+                                        finishCurrentLesson(skipped)
                                     },
                                     onExit = {
                                         teacherSpeech.stop()

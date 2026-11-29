@@ -109,7 +109,8 @@ const LATIN = /[A-Za-z]/;
 
 /** 一个字符属于哪一侧；标点跟着前一个有效字符走，避免把句读切散。 */
 function languageOfChar(char: string, previous: SpeechLanguage): SpeechLanguage {
-  if (CJK.test(char)) return 'zh';
+  // 只看汉字，不把全角标点当中文：英文句子里的「，」不应把缩写切成两段。
+  if (HAN.test(char)) return 'zh';
   if (LATIN.test(char)) return 'en';
   return previous;
 }
@@ -144,7 +145,8 @@ export function splitByLanguage(text: string): SpeechSegment[] {
   for (const segment of raw) {
     const previous = merged[merged.length - 1];
     const shortEnough = [...segment.text.replace(/\s+/gu, '')].length < 3;
-    if (previous && shortEnough) {
+    // 只能和同语言段合并。跨语言合并会把「好」交给英文分词器，发音会坏。
+    if (previous && shortEnough && previous.language === segment.language) {
       previous.text += segment.text;
     } else {
       merged.push({ ...segment });

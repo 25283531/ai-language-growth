@@ -126,13 +126,17 @@ export class TencentCloudTtsAdapter implements TtsAdapter {
     const voiceType = Number(this.config.options?.voiceType ?? 101001);
     const sampleRate = Number(this.config.options?.sampleRate ?? 16000);
     const configuredPrimaryLanguage = Number(this.config.options?.primaryLanguage ?? 1);
-    // 纯英文用英文主语言，避免英文缩写被中文分词器从撇号处切开。
-    const primaryLanguage = resolvePrimaryLanguage(request.text, configuredPrimaryLanguage);
     const volume = Number(this.config.options?.volume ?? 0);
     // 语速口径统一：纯英文按档变速，混排固定 0.8，纯中文自然语速。切段只用于选音色。
     const effective = resolveEffectiveTeacherSpeed(request.text, request.voice.teacherSpeed ?? 1);
     const segments = splitByLanguage(request.text);
     if (!segments.length) throw new Error('腾讯云 TTS 的文本为空');
+    // PrimaryLanguage 是整次请求的全局参数，不是逐字识别。混排句里必须
+    // 按每一段自己的语言选择：英文段用英文主语言，中文段用中文主语言。
+    // 否则「中文引导 + They're...」会整段按中文分词，缩写仍从撇号处切开。
+    const segmentLanguages = segments.map((segment) =>
+      resolvePrimaryLanguage(segment.text, configuredPrimaryLanguage),
+    );
     const speedValue = tencentSpeedValue(effective.speed);
     const parts: Buffer[] = [];
     for (const [index, segment] of segments.entries()) {
@@ -142,7 +146,7 @@ export class TencentCloudTtsAdapter implements TtsAdapter {
         VoiceType: voiceType,
         Codec: codec,
         SampleRate: sampleRate,
-        PrimaryLanguage: primaryLanguage,
+        PrimaryLanguage: segmentLanguages[index],
         Speed: speedValue,
         Volume: volume,
       }, request.timeoutMs ?? 15000);
@@ -159,7 +163,7 @@ export class TencentCloudTtsAdapter implements TtsAdapter {
       speed: speedValue,
       voice: voiceType,
       modelAlias: this.config.modelAlias ?? '',
-      extra: [codec, sampleRate, primaryLanguage, volume, request.voiceIdentity, this.config.baseUrl, 'lang-speed-v2'],
+      extra: [codec, sampleRate, segmentLanguages.join(','), volume, request.voiceIdentity, this.config.baseUrl, 'lang-speed-v2'],
     });
     const dir = resolveAudioDir();
     mkdirSync(dir, { recursive: true });

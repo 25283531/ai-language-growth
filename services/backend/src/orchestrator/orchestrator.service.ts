@@ -1176,7 +1176,11 @@ export class OrchestratorService {
   }
 
   /** 结课。 */
-  async finishLesson(lessonSessionId: string, learnerId: string) {
+  async finishLesson(
+    lessonSessionId: string,
+    learnerId: string,
+    skippedLearningItemIds: string[] = [],
+  ) {
     const session = await this.prisma.lesson_sessions.findUnique({
       where: { id: lessonSessionId },
     });
@@ -1243,6 +1247,23 @@ export class OrchestratorService {
         currentReviewScheduleId: null,
       },
     });
+
+    // 孩子主动跳过的分句也是“尚未掌握”的内容：结课时按初次学习排 1 天后的
+    // 复习，而不是当作已完成。只接受真实存在的 learning_items，避免脏 id。
+    const skippedIds = Array.from(new Set(skippedLearningItemIds.filter(Boolean)));
+    if (skippedIds.length > 0) {
+      const skippedItems = await this.prisma.learning_items.findMany({
+        where: { id: { in: skippedIds } },
+        select: { id: true, skillNodeId: true },
+      });
+      for (const item of skippedItems) {
+        await this.planner.scheduleInitialReview({
+          learnerId,
+          skillNodeId: item.skillNodeId,
+          learningItemId: item.id,
+        });
+      }
+    }
 
     const reviewScheduled = await this.prisma.review_schedules.findMany({
       where: { learnerId, completedAt: null },

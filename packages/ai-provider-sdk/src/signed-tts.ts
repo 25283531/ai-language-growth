@@ -25,7 +25,7 @@ import {
   type HttpServiceOptions,
 } from './http';
 import { audioFingerprint } from './audio-fingerprint';
-import { resolvePrimaryLanguage } from './language-speed';
+import { resolvePrimaryLanguage, splitByLanguage } from './language-speed';
 
 /** 签名型协议特有的配置项，全部由 .env 注入。 */
 export interface SignedTtsOptions extends HttpServiceOptions {
@@ -91,6 +91,54 @@ export function mapTeacherSpeedToOffset(teacherSpeed: number): number {
   const clamped = Math.min(4, Math.max(0.25, teacherSpeed));
   const offset = clamped < 1 ? (clamped - 1) * 1.33 : (clamped - 1) * 0.5;
   return Math.round(Math.min(1, Math.max(-1, offset)) * 10) / 10;
+}
+
+/** 读取 WAV 的 fmt/data 块；只接受容器完整的文件，避免把半截音频拼进去。 */
+function readWavPart(buffer: Buffer): { fmt: Buffer; data: Buffer } {
+  if (
+    buffer.length < 44 ||
+    buffer.toString('latin1', 0, 4) !== 'RIFF' ||
+    buffer.toString('latin1', 8, 12) !== 'WAVE'
+  ) {
+    throw new Error('WAV 分段缺少 RIFF/WAVE 头');
+  }
+  let fmt: Buffer | undefined;
+  let data: Buffer | undefined;
+  let offset = 12;
+  while (offset + 8 <= buffer.length) {
+    const id = buffer.toString('latin1', offset, offset + 4);
+    const size = buffer.readUInt32LE(offset + 4);
+    const start = offset + 8;
+    const end = start + size;
+    if (end > buffer.length) throw new Error('WAV 分段块长度越界');
+    if (id === 'fmt ') fmt = buffer.subarray(start, end);
+    if (id === 'data') data = buffer.subarray(start, end);
+    offset = end + (size & 1);
+  }
+  if (!fmt || fmt.length < 16 || !data) throw new Error('WAV 分段缺少 fmt/data 块');
+  return { fmt: Buffer.from(fmt.subarray(0, 16)), data };
+}
+
+/** MP3 直接拼接帧流；WAV 需要合并 PCM 并重建单一 RIFF 头。 */
+function joinAudioParts(parts: Buffer[], codec: 'mp3' | 'wav'): Buffer {
+  if (codec === 'mp3') return Buffer.concat(parts);
+  if (!parts.length) return Buffer.alloc(0);
+  const wavParts = parts.map(readWavPart);
+  const fmt = wavParts[0]!.fmt;
+  if (wavParts.some((part) => !part.fmt.equals(fmt))) {
+    throw new Error('WAV 分段格式不一致，拒绝拼接');
+  }
+  const data = Buffer.concat(wavParts.map((part) => part.data));
+  const header = Buffer.alloc(44);
+  header.write('RIFF', 0, 'latin1');
+  header.writeUInt32LE(36 + data.length, 4);
+  header.write('WAVE', 8, 'latin1');
+  header.write('fmt ', 12, 'latin1');
+  header.writeUInt32LE(16, 16);
+  fmt.copy(header, 20);
+  header.write('data', 36, 'latin1');
+  header.writeUInt32LE(data.length, 40);
+  return Buffer.concat([header, data]);
 }
 
 async function failureBody(res: Response): Promise<string> {
@@ -207,85 +255,107 @@ export class SignedJsonTtsAdapter implements TtsAdapter {
       throw new Error(`adapter ${this.alias} 不支持的模型类型 ${modelType}`);
     }
     const audioField = this.options.audioField ?? 'Audio';
-    // 纯英文必须用英文主语言，否则供应商会把 I'll / they're / it's
-    // 从撇号处切开，读成“先读前半段、再读撇号后面”。配置值只用于中英混排。
-    const primaryLanguage = resolvePrimaryLanguage(request.text, this.options.primaryLanguage);
+    const segments = splitByLanguage(request.text);
+    if (!segments.length) throw new Error(`adapter ${this.alias} 文本为空`);
+    // PrimaryLanguage 是整次请求的全局参数。混排文本不能整段沿用配置值：
+    // 中文引导 + 英文缩写必须按段分别选择主语言，否则英文段仍会被中文
+    // 分词器从撇号处切开。
+    const primaryLanguages = segments.map((segment) =>
+      resolvePrimaryLanguage(segment.text, this.options.primaryLanguage),
+    );
     const started = Date.now();
+    const parts: Buffer[] = [];
 
-    const payload = {
-      // 配置注入的额外字段放在最前：一段 .env 不能覆盖教学文本、音色或编码，
-      // 否则会绕过 Router 的档位选择（约束一/二）。
-      ...this.options.extraBody,
-      Text: request.text,
-      // 每次调用（包括重试）都生成新的幂等会话标识，且签名基于新的时间戳重算。
-      SessionId: randomUUID(),
-      VoiceType: voiceType,
-      Codec: codec,
-      SampleRate: this.options.sampleRate ?? 16000,
-      Speed: speed,
-      Volume: this.options.volume ?? 0,
-      PrimaryLanguage: primaryLanguage,
-      ProjectId: 0,
-      ModelType: modelType,
-    };
-
-    const body = JSON.stringify(payload);
-    const headers = buildSignedHeaders({
-      host,
-      service: this.options.service,
-      secretId,
-      secretKey,
-      action: this.options.action,
-      version: this.options.version,
-      region: this.options.region,
-      body,
-      timestamp: Math.floor(Date.now() / 1000),
-    });
-
-    const res = await fetch(baseUrl.replace(/\/$/, ''), {
-      method: 'POST',
-      headers,
-      body,
-      signal: AbortSignal.timeout(request.timeoutMs ?? 12000),
-    });
-    if (!res.ok) {
-      throw new Error(`adapter ${this.alias} 调用失败: HTTP ${res.status} ${await failureBody(res)}`);
-    }
-
-    const json = (await res.json()) as {
-      Response?: {
-        Audio?: string;
-        Error?: { Code?: string; Message?: string };
-        RequestId?: string;
-        [key: string]: unknown;
+    for (const [index, segment] of segments.entries()) {
+      const primaryLanguage = primaryLanguages[index]!;
+      const payload = {
+        // 配置注入的额外字段放在最前：一段 .env 不能覆盖教学文本、音色或编码，
+        // 否则会绕过 Router 的档位选择（约束一/二）。
+        ...this.options.extraBody,
+        Text: segment.text,
+        // 每次调用（包括重试）都生成新的幂等会话标识，且签名基于新的时间戳重算。
+        SessionId: randomUUID(),
+        VoiceType: voiceType,
+        Codec: codec,
+        SampleRate: this.options.sampleRate ?? 16000,
+        Speed: speed,
+        Volume: this.options.volume ?? 0,
+        PrimaryLanguage: primaryLanguage,
+        ProjectId: 0,
+        ModelType: modelType,
       };
-    };
-    const envelope = json.Response;
-    if (!envelope) {
-      throw new Error(`adapter ${this.alias} 响应缺少业务信封`);
-    }
-    if (envelope.Error) {
-      throw new Error(
-        `adapter ${this.alias} 调用失败: ${envelope.Error.Code ?? 'unknown'} ` +
-          `${envelope.Error.Message ?? ''} (requestId=${envelope.RequestId ?? '-'})`,
-      );
+
+      const body = JSON.stringify(payload);
+      const headers = buildSignedHeaders({
+        host,
+        service: this.options.service,
+        secretId,
+        secretKey,
+        action: this.options.action,
+        version: this.options.version,
+        region: this.options.region,
+        body,
+        timestamp: Math.floor(Date.now() / 1000),
+      });
+
+      const res = await fetch(baseUrl.replace(/\/$/, ''), {
+        method: 'POST',
+        headers,
+        body,
+        signal: AbortSignal.timeout(request.timeoutMs ?? 12000),
+      });
+      if (!res.ok) {
+        throw new Error(
+          `adapter ${this.alias} 第 ${index + 1}/${segments.length} 段调用失败: ` +
+            `HTTP ${res.status} ${await failureBody(res)}`,
+        );
+      }
+
+      const json = (await res.json()) as {
+        Response?: {
+          Audio?: string;
+          Error?: { Code?: string; Message?: string };
+          RequestId?: string;
+          [key: string]: unknown;
+        };
+      };
+      const envelope = json.Response;
+      if (!envelope) {
+        throw new Error(`adapter ${this.alias} 第 ${index + 1}/${segments.length} 段响应缺少业务信封`);
+      }
+      if (envelope.Error) {
+        throw new Error(
+          `adapter ${this.alias} 第 ${index + 1}/${segments.length} 段调用失败: ` +
+            `${envelope.Error.Code ?? 'unknown'} ${envelope.Error.Message ?? ''} ` +
+            `(requestId=${envelope.RequestId ?? '-'})`,
+        );
+      }
+
+      const encoded = envelope[audioField];
+      if (typeof encoded !== 'string' || !encoded) {
+        throw new Error(
+          `adapter ${this.alias} 第 ${index + 1}/${segments.length} 段响应缺少 Base64 音频字段 ${audioField}`,
+        );
+      }
+      const bytes = Buffer.from(encoded, 'base64');
+      if (bytes.length < 128) {
+        throw new Error(
+          `adapter ${this.alias} 第 ${index + 1}/${segments.length} 段返回音频过短 (${bytes.length} bytes)`,
+        );
+      }
+      // 有些服务返回无 ID3 标签的裸 MP3 帧流，两种形态都是合法可播放音频。
+      const isMp3 = bytes.subarray(0, 3).toString('latin1') === 'ID3' ||
+        (bytes[0] === 0xff && (bytes[1]! & 0xe0) === 0xe0);
+      const isWav = bytes.subarray(0, 4).toString('latin1') === 'RIFF';
+      if (codec === 'wav' ? !isWav : !isMp3) {
+        throw new Error(
+          `adapter ${this.alias} 第 ${index + 1}/${segments.length} 段返回的音频容器与配置的编码不一致 (${codec})`,
+        );
+      }
+      parts.push(bytes);
     }
 
-    const encoded = envelope[audioField];
-    if (typeof encoded !== 'string' || !encoded) {
-      throw new Error(`adapter ${this.alias} 响应缺少 Base64 音频字段 ${audioField}`);
-    }
-    const bytes = Buffer.from(encoded, 'base64');
-    if (bytes.length < 128) {
-      throw new Error(`adapter ${this.alias} 返回音频过短 (${bytes.length} bytes)`);
-    }
-    // 有些服务返回无 ID3 标签的裸 MP3 帧流，两种形态都是合法可播放音频。
-    const isMp3 = bytes.subarray(0, 3).toString('latin1') === 'ID3' ||
-      (bytes[0] === 0xff && (bytes[1]! & 0xe0) === 0xe0);
-    const isWav = bytes.subarray(0, 4).toString('latin1') === 'RIFF';
-    if (codec === 'wav' ? !isWav : !isMp3) {
-      throw new Error(`adapter ${this.alias} 返回的音频容器与配置的编码不一致 (${codec})`);
-    }
+    const bytes = joinAudioParts(parts, codec);
 
     // 文件名指纹统一走共享纯函数：纳入课程作用域/音色版本/模型族、补齐
     // voiceStyle/pronunciationMode、移除 pauseAfterSentenceMs。协议/动作/服务/
@@ -303,7 +373,7 @@ export class SignedJsonTtsAdapter implements TtsAdapter {
         this.options.region ?? '',
         baseUrl,
         this.options.sampleRate ?? 16000,
-        primaryLanguage,
+        primaryLanguages.join(','),
         this.options.volume ?? 0,
         this.options.modelType ?? 1,
         JSON.stringify(this.options.extraBody ?? {}),

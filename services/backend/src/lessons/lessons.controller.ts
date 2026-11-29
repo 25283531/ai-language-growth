@@ -132,7 +132,11 @@ export class LessonsController {
     await this.auth.assertLearnerOwnership(extractBearerToken(authorization, cookie), parsed.data.learnerId);
     const session = await this.prisma.lesson_sessions.findUnique({ where: { id }, select: { learnerId: true } });
     if (!session || session.learnerId !== parsed.data.learnerId) throw new HttpException('无权访问该课堂', 403);
-    return this.orchestrator.finishLesson(id, parsed.data.learnerId);
+    return this.orchestrator.finishLesson(
+      id,
+      parsed.data.learnerId,
+      parsed.data.skippedLearningItemIds ?? [],
+    );
   }
 
   /** P3：语法点 + 当前批完形（每批 5 题）。 */

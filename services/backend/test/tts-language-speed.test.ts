@@ -57,6 +57,13 @@ describe('splitByLanguage', () => {
     assert.equal(segments.some((segment) => segment.language === 'zh'), true);
   });
 
+  it('短中文不能并进英文段，否则会被英文分词器读坏', () => {
+    const segments = splitByLanguage("I'll go. 好。");
+    assert.equal(segments.length, 2);
+    assert.equal(segments[0]!.language, 'en');
+    assert.equal(segments[1]!.language, 'zh');
+  });
+
   it('空白文本返回空数组，不抛错', () => {
     assert.deepEqual(splitByLanguage('   '), []);
   });
@@ -127,8 +134,8 @@ describe('供应商换算：把有效语速换成各自的参数', () => {
 });
 
 describe('适配器：按语言分段请求并拼接音频', () => {
-  function stubFetch(): Array<{ Text: string; Speed: number }> {
-    const bodies: Array<{ Text: string; Speed: number }> = [];
+  function stubFetch(): Array<{ Text: string; Speed: number; PrimaryLanguage: number }> {
+    const bodies: Array<{ Text: string; Speed: number; PrimaryLanguage: number }> = [];
     globalThis.fetch = (async (_url: string | URL | Request, init?: RequestInit) => {
       bodies.push(JSON.parse(String(init?.body)));
       const audio = Buffer.concat([Buffer.from([0xff, 0xf3, 0x48, 0xc4]), Buffer.alloc(252)]);
@@ -180,5 +187,19 @@ describe('适配器：按语言分段请求并拼接音频', () => {
 
     assert.equal(bodies.length, 1);
     assert.equal(bodies[0]!.Speed, -2);
+    assert.equal(bodies[0]!.PrimaryLanguage, 2);
+  });
+
+  it('中英混排逐段选主语言，英文缩写不会被中文分词器拆开', async () => {
+    process.env.AI_AUDIO_DIR = mkdtempSync(join(tmpdir(), 'alg-tts-lang-'));
+    const bodies = stubFetch();
+    await adapter(process.env.AI_AUDIO_DIR).invoke(
+      request("听一听。They're here. I'll go."),
+    );
+
+    assert.equal(bodies.length, 2);
+    assert.equal(bodies[0]!.PrimaryLanguage, 1);
+    assert.equal(bodies[1]!.PrimaryLanguage, 2);
+    assert.match(bodies[1]!.Text, /They're here\. I'll go\./);
   });
 });

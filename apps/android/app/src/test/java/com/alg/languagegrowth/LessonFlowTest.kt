@@ -28,6 +28,54 @@ class LessonFlowTest {
     }
 
     @Test
+    fun `跳过上限严格为三成且短课不能跳过`() {
+        assertEquals(0, maxSkippableSentences(0))
+        assertEquals(0, maxSkippableSentences(3))
+        assertEquals(1, maxSkippableSentences(4))
+        assertEquals(3, maxSkippableSentences(10))
+        assertEquals(6, maxSkippableSentences(20))
+    }
+
+    @Test
+    fun `跳过当前句会记录并前进`() {
+        val state = LessonFlowState(stage = LessonStage.SENTENCE, sentenceIndex = 1)
+        val next = state.skipCurrentSentence("s2", "item-2", sentenceCount = 5)
+        assertEquals(2, next.sentenceIndex)
+        assertEquals(listOf("s2"), next.skippedSentenceIds)
+        assertEquals(listOf("item-2"), next.skippedLearningItemIds)
+        assertEquals(LessonStage.SENTENCE, next.stage)
+    }
+
+    @Test
+    fun `最后一句跳过后进入语法且不重复记录`() {
+        val state = LessonFlowState(
+            stage = LessonStage.SENTENCE,
+            sentenceIndex = 9,
+            skippedSentenceIds = listOf("s1"),
+            skippedLearningItemIds = listOf("item-1"),
+        )
+        val next = state.skipCurrentSentence("s10", "item-10", sentenceCount = 10)
+        assertEquals(LessonStage.GRAMMAR, next.stage)
+        assertEquals(listOf("s1", "s10"), next.skippedSentenceIds)
+        assertEquals(listOf("item-1", "item-10"), next.skippedLearningItemIds)
+        assertEquals(
+            next,
+            next.skipCurrentSentence("s10", "item-10", sentenceCount = 10),
+        )
+    }
+
+    @Test
+    fun `超过三成上限后跳过不再生效`() {
+        val state = LessonFlowState(
+            stage = LessonStage.SENTENCE,
+            sentenceIndex = 1,
+            skippedSentenceIds = listOf("s1"),
+        )
+        // 4 句最多跳 1 句，第二次跳过必须被拒绝。
+        assertEquals(state, state.skipCurrentSentence("s2", "item-2", sentenceCount = 4))
+    }
+
+    @Test
     fun `最后一句读完进入语法`() {
         val state = LessonFlowState(stage = LessonStage.SENTENCE, sentenceIndex = 4)
         val next = state.afterSentenceScore(90.0, sentenceCount = 5)
