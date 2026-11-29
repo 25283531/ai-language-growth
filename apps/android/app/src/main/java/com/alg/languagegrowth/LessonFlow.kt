@@ -57,6 +57,47 @@ internal fun maxSkippableSentences(sentenceCount: Int): Int =
 
 internal enum class LessonStage { WORDS, PASSAGE, SENTENCE, GRAMMAR, COMPREHENSION, CLOZE, EXPRESSION, FINISH }
 
+/** 旧服务端没有 dayPlan 时的完整课堂顺序；新服务端按天裁剪。 */
+internal val DEFAULT_LESSON_STAGE_SEQUENCE = listOf(
+    LessonStage.WORDS,
+    LessonStage.PASSAGE,
+    LessonStage.SENTENCE,
+    LessonStage.GRAMMAR,
+    LessonStage.COMPREHENSION,
+    LessonStage.CLOZE,
+    LessonStage.EXPRESSION,
+    LessonStage.FINISH,
+)
+
+/** 把服务端阶段串成一条可执行顺序，并保证 FINISH 永远在最后。 */
+internal fun lessonStageSequence(dayPlan: LessonDayPlan?): List<LessonStage> {
+    val stages = dayPlan?.stages
+        ?.filter { it != LessonStage.FINISH }
+        ?.distinct()
+        .orEmpty()
+    val base = if (stages.isEmpty()) DEFAULT_LESSON_STAGE_SEQUENCE else stages + LessonStage.FINISH
+    return if (base.lastOrNull() == LessonStage.FINISH) base else base + LessonStage.FINISH
+}
+
+internal fun nextLessonStage(
+    sequence: List<LessonStage>,
+    current: LessonStage,
+): LessonStage {
+    val index = sequence.indexOf(current)
+    return if (index >= 0 && index + 1 < sequence.size) sequence[index + 1] else LessonStage.FINISH
+}
+
+internal fun lessonStageTitle(stage: LessonStage): String = when (stage) {
+    LessonStage.WORDS -> "重点词汇"
+    LessonStage.PASSAGE -> "读课文"
+    LessonStage.SENTENCE -> "分句跟读"
+    LessonStage.GRAMMAR -> "语法讲解"
+    LessonStage.COMPREHENSION -> "理解题"
+    LessonStage.CLOZE -> "完形练习"
+    LessonStage.EXPRESSION -> "说一说"
+    LessonStage.FINISH -> "完成"
+}
+
 internal data class LessonFlowState(
     val stage: LessonStage = LessonStage.WORDS,
     val sentenceIndex: Int = 0,
@@ -108,11 +149,12 @@ internal data class LessonExpressionBinding(
 internal fun LessonFlowState.afterSentenceScore(
     score: Double,
     sentenceCount: Int,
+    nextStage: LessonStage = LessonStage.GRAMMAR,
 ): LessonFlowState {
     if (score <= LESSON_PASS_SCORE) return this
     val next = sentenceIndex + 1
     if (next < sentenceCount) return copy(sentenceIndex = next)
-    return copy(stage = LessonStage.GRAMMAR, wordPasses = 0)
+    return copy(stage = nextStage, wordPasses = 0)
 }
 
 /** 跳过当前句：记录分句与教材条目 id 后前进；最后一句跳过后进入语法讲解。 */
@@ -120,6 +162,7 @@ internal fun LessonFlowState.skipCurrentSentence(
     sentenceId: String,
     learningItemId: String,
     sentenceCount: Int,
+    nextStage: LessonStage = LessonStage.GRAMMAR,
 ): LessonFlowState {
     if (sentenceId.isBlank() || skippedSentenceIds.contains(sentenceId)) return this
     // 纯状态层也守住 30% 上限，避免只靠按钮禁用而被其他入口绕过。
@@ -138,7 +181,7 @@ internal fun LessonFlowState.skipCurrentSentence(
     return if (next < sentenceCount) {
         recorded.copy(sentenceIndex = next)
     } else {
-        recorded.copy(stage = LessonStage.GRAMMAR, wordPasses = 0)
+        recorded.copy(stage = nextStage, wordPasses = 0)
     }
 }
 
@@ -148,13 +191,16 @@ internal fun LessonFlowState.withWordPass(score: Double): LessonFlowState {
     return copy(wordPasses = minOf(wordPasses + 1, WORD_PASS_REQUIRED))
 }
 
-internal fun LessonFlowState.advanceWord(wordCount: Int): LessonFlowState {
+internal fun LessonFlowState.advanceWord(
+    wordCount: Int,
+    nextStage: LessonStage = LessonStage.PASSAGE,
+): LessonFlowState {
     if (wordPasses < WORD_PASS_REQUIRED) return this
     val next = wordIndex + 1
     return if (next < wordCount) {
         copy(wordIndex = next, wordPasses = 0)
     } else {
-        copy(stage = LessonStage.PASSAGE, wordIndex = 0, wordPasses = 0)
+        copy(stage = nextStage, wordIndex = 0, wordPasses = 0)
     }
 }
 
@@ -254,17 +300,41 @@ internal fun LessonFlowHost(
 ) {
     val sentences = passage.sentences
     val words = passage.focusWords
-    var state by remember(passage.unitId) {
-        // 没有重点词的单元不能停在空白“重点词汇”页：直接从整篇课文开始。
-        mutableStateOf(
-            if (passage.focusWords.isEmpty()) {
-                LessonFlowState(stage = LessonStage.PASSAGE)
-            } else {
-                LessonFlowState()
-            },
-        )
+    val stageSequence = remember(passage.unitId, passage.contentVersion, passage.dayPlan) {
+        lessonStageSequence(passage.dayPlan)
+    }
+    fun nextStage(current: LessonStage): LessonStage = nextLessonStage(stageSequence, current)
+    val firstStage = stageSequence.firstOrNull() ?: LessonStage.PASSAGE
+    val initialStage = if (firstStage == LessonStage.WORDS && words.isEmpty()) {
+        nextLessonStage(stageSequence, LessonStage.WORDS)
+    } else {
+        firstStage
+    }
+    var state by remember(passage.unitId, passage.contentVersion, passage.dayPlan) {
+        // 新服务端按当天下发阶段；旧服务端没有 dayPlan 时仍从重点词开始。
+        mutableStateOf(LessonFlowState(stage = initialStage))
     }
     val scope = rememberCoroutineScope()
+
+    // 第 4 天直接从理解题开始，第 5 天可能直接从表达开始：进入课堂就要拉取当天数据。
+    LaunchedEffect(passage.unitId, passage.contentVersion, passage.dayPlan?.dayIndex) {
+        when (state.stage) {
+            LessonStage.COMPREHENSION -> onEnterComprehension()
+            LessonStage.CLOZE -> onEnterCloze()
+            LessonStage.EXPRESSION -> onEnterExpression()
+            else -> Unit
+        }
+    }
+
+    fun goToStage(next: LessonStage) {
+        state = state.copy(stage = next)
+        when (next) {
+            LessonStage.COMPREHENSION -> onEnterComprehension()
+            LessonStage.CLOZE -> onEnterCloze()
+            LessonStage.EXPRESSION -> onEnterExpression()
+            else -> Unit
+        }
+    }
     val maxSkips = maxSkippableSentences(sentences.size)
     val skippedCount = state.skippedSentenceIds.size
 
@@ -374,22 +444,22 @@ internal fun LessonFlowHost(
         }
     }
 
+    val stepIndex = stageSequence.indexOf(state.stage).takeIf { it >= 0 } ?: stageSequence.lastIndex
+    val dayPlan = passage.dayPlan
+    val stageLabel = if (dayPlan != null) {
+        "本周第 ${dayPlan.dayIndex} 天 · ${lessonStageTitle(state.stage)}"
+    } else {
+        "第 ${stepIndex + 1} 步 · ${lessonStageTitle(state.stage)}"
+    }
+    val stepHint = if (dayPlan != null) "第 ${stepIndex + 1}/${stageSequence.size} 步" else ""
+    val progressHint = when (state.stage) {
+        LessonStage.SENTENCE -> "${state.sentenceIndex + 1}/${sentences.size.coerceAtLeast(1)} 句"
+        LessonStage.WORDS -> "${state.wordIndex + 1}/${words.size.coerceAtLeast(1)} 词"
+        else -> ""
+    }
     LessonHeader(
-        stage = when (state.stage) {
-            LessonStage.WORDS -> "第一步 · 重点词汇"
-            LessonStage.PASSAGE -> "第二步 · 读整篇"
-            LessonStage.SENTENCE -> "第三步 · 分句跟读"
-            LessonStage.GRAMMAR -> "第四步 · 语法讲解"
-            LessonStage.COMPREHENSION -> "第五步 · 理解题"
-            LessonStage.CLOZE -> "第六步 · 完形练习"
-            LessonStage.EXPRESSION -> "第七步 · 说一说"
-            LessonStage.FINISH -> "完成这堂课"
-        },
-        hint = when (state.stage) {
-            LessonStage.SENTENCE -> "${state.sentenceIndex + 1}/${sentences.size.coerceAtLeast(1)} 句"
-            LessonStage.WORDS -> "${state.wordIndex + 1}/${words.size.coerceAtLeast(1)} 词"
-            else -> ""
-        },
+        stage = stageLabel,
+        hint = listOf(stepHint, progressHint).filter { it.isNotBlank() }.joinToString(" · "),
         onExit = {
             stopAudio()
             onExit()
@@ -403,8 +473,14 @@ internal fun LessonFlowHost(
             playingKey = playingKey,
             onPlayAll = playAll,
             onPlaySentence = playSentence,
+            nextLabel = when (nextStage(LessonStage.PASSAGE)) {
+                LessonStage.SENTENCE -> "开始逐句跟读"
+                LessonStage.EXPRESSION -> "进入说一说"
+                LessonStage.FINISH -> "完成今天的学习"
+                else -> "继续"
+            },
             onNext = {
-                state = state.copy(stage = LessonStage.SENTENCE, sentenceIndex = 0)
+                goToStage(nextStage(LessonStage.PASSAGE))
                 resetAttempts()
             },
         )
@@ -412,7 +488,7 @@ internal fun LessonFlowHost(
         LessonStage.SENTENCE -> {
             val sentence = sentences.getOrNull(state.sentenceIndex)
             if (sentence == null) {
-                state = state.copy(stage = LessonStage.GRAMMAR)
+                goToStage(nextStage(LessonStage.SENTENCE))
             } else {
                 SentencePage(
                     sentence = sentence,
@@ -429,12 +505,20 @@ internal fun LessonFlowHost(
                     onPlay = { slow -> playSentence(sentence, slow) },
                     canAdvance = cleared,
                     advanceLabel = if (state.sentenceIndex == sentences.lastIndex) {
-                        "进入语法讲解 →"
+                        when (nextStage(LessonStage.SENTENCE)) {
+                            LessonStage.GRAMMAR -> "进入语法讲解 →"
+                            LessonStage.FINISH -> "完成今天的跟读 →"
+                            else -> "继续 →"
+                        }
                     } else {
                         "下一句 →"
                     },
                     onAdvance = {
-                        state = state.afterSentenceScore(clearedScore, sentences.size)
+                        state = state.afterSentenceScore(
+                            clearedScore,
+                            sentences.size,
+                            nextStage(LessonStage.SENTENCE),
+                        )
                     },
                     canSkip = skippedCount < maxSkips && !scoring && !recording,
                     skipHint = if (maxSkips == 0) {
@@ -448,6 +532,7 @@ internal fun LessonFlowHost(
                             sentence.id,
                             sentence.learningItemId,
                             sentences.size,
+                            nextStage(LessonStage.SENTENCE),
                         )
                         resetAttempts()
                     },
@@ -460,7 +545,7 @@ internal fun LessonFlowHost(
         LessonStage.WORDS -> {
             val word = words.getOrNull(state.wordIndex)
             if (word == null) {
-                state = state.copy(stage = LessonStage.PASSAGE)
+                goToStage(nextStage(LessonStage.WORDS))
             } else {
                 WordPage(
                     word = word,
@@ -481,8 +566,14 @@ internal fun LessonFlowHost(
                         if (ref != null) playRef(ref)
                     },
                     canAdvance = state.wordPasses >= WORD_PASS_REQUIRED,
-                    advanceLabel = if (state.wordIndex == words.lastIndex) "进入课文 →" else "下一个词 →",
-                    onAdvance = { state = state.advanceWord(words.size) },
+                    advanceLabel = if (state.wordIndex == words.lastIndex) {
+                        if (nextStage(LessonStage.WORDS) == LessonStage.PASSAGE) "进入课文 →" else "继续 →"
+                    } else {
+                        "下一个词 →"
+                    },
+                    onAdvance = {
+                        state = state.advanceWord(words.size, nextStage(LessonStage.WORDS))
+                    },
                     onBegin = beginHold,
                     onEnd = endHold,
                 )
@@ -495,10 +586,13 @@ internal fun LessonFlowHost(
             busy = busy,
             onSpeak = speakText,
             onPlaySentence = playSentence,
-            onStartComprehension = {
-                state = state.copy(stage = LessonStage.COMPREHENSION)
-                onEnterComprehension()
+            continueLabel = when (nextStage(LessonStage.GRAMMAR)) {
+                LessonStage.COMPREHENSION -> "进入理解题"
+                LessonStage.CLOZE -> "进入完形练习"
+                LessonStage.FINISH -> "完成今天的学习"
+                else -> "继续"
             },
+            onContinue = { goToStage(nextStage(LessonStage.GRAMMAR)) },
         )
 
         LessonStage.COMPREHENSION -> ComprehensionScreen(
@@ -509,14 +603,8 @@ internal fun LessonFlowHost(
             error = comprehension.error,
             onSelect = comprehension.onSelect,
             onSubmit = comprehension.onSubmit,
-            onContinue = {
-                state = state.copy(stage = LessonStage.CLOZE)
-                onEnterCloze()
-            },
-            onSkip = {
-                state = state.copy(stage = LessonStage.CLOZE)
-                onEnterCloze()
-            },
+            onContinue = { goToStage(nextStage(LessonStage.COMPREHENSION)) },
+            onSkip = { goToStage(nextStage(LessonStage.COMPREHENSION)) },
         )
 
         LessonStage.CLOZE -> ClozeScreen(
@@ -530,14 +618,15 @@ internal fun LessonFlowHost(
             onSelect = cloze.onSelect,
             onSubmit = cloze.onSubmit,
             onNext = cloze.onNext,
-            onContinue = {
-                state = state.copy(stage = LessonStage.EXPRESSION)
-                onEnterExpression()
+            onContinue = { goToStage(nextStage(LessonStage.CLOZE)) },
+            continueLabel = when (nextStage(LessonStage.CLOZE)) {
+                LessonStage.EXPRESSION -> "进入表达任务"
+                LessonStage.FINISH -> "完成今天的学习"
+                else -> "继续"
             },
-            continueLabel = "进入表达任务",
             onExit = {
                 cloze.onExit()
-                state = state.copy(stage = LessonStage.FINISH)
+                goToStage(LessonStage.FINISH)
             },
         )
 
@@ -549,11 +638,12 @@ internal fun LessonFlowHost(
             error = expression.error,
             onAnswerChange = expression.onAnswerChange,
             onSubmit = expression.onSubmit,
-            onDone = { state = state.copy(stage = LessonStage.FINISH) },
-            onSkip = { state = state.copy(stage = LessonStage.FINISH) },
+            onDone = { goToStage(nextStage(LessonStage.EXPRESSION)) },
+            onSkip = { goToStage(nextStage(LessonStage.EXPRESSION)) },
         )
 
         LessonStage.FINISH -> FinishPage(
+            dayPlan = dayPlan,
             skippedCount = skippedCount,
             reviewCount = state.skippedLearningItemIds.size,
             onFinish = {
@@ -583,6 +673,7 @@ private fun PassagePage(
     playingKey: String,
     onPlayAll: (Boolean) -> Unit,
     onPlaySentence: (PassageSentence, Boolean) -> Unit,
+    nextLabel: String,
     onNext: () -> Unit,
 ) {
     var slow by remember { mutableStateOf(false) }
@@ -593,10 +684,18 @@ private fun PassagePage(
         fill = GrowthColors.BlueWash,
         outline = GrowthColors.Blue.copy(alpha = 0.22f),
     ) {
-        GrowthSectionTitle("整篇课文", "📖")
+        GrowthSectionTitle("今日课文", "📖")
         Text(passage.title, style = MaterialTheme.typography.titleLarge, color = GrowthColors.Ink)
+        passage.dayPlan?.let { day ->
+            Text(
+                "第 ${day.dayIndex} 天 · ${day.title}",
+                style = MaterialTheme.typography.labelLarge,
+                color = GrowthColors.PrimaryDeep,
+            )
+        }
         Text(
-            "重点词学完了，先听两遍整篇，再一句一句跟读。",
+            passage.dayPlan?.focusZh?.takeIf { it.isNotBlank() }
+                ?: "重点词学完了，先听两遍整篇，再一句一句跟读。",
             style = MaterialTheme.typography.bodySmall,
             color = GrowthColors.InkSoft,
         )
@@ -640,7 +739,7 @@ private fun PassagePage(
         }
     }
 
-    GrowthPrimaryButton("进入分句朗读", onNext, emoji = "🎤")
+    GrowthPrimaryButton(nextLabel, onNext, emoji = "🎤")
 }
 
 @Composable
@@ -851,7 +950,8 @@ private fun GrammarPage(
     busy: Boolean,
     onSpeak: (String) -> Unit,
     onPlaySentence: (PassageSentence, Boolean) -> Unit,
-    onStartComprehension: () -> Unit,
+    continueLabel: String,
+    onContinue: () -> Unit,
 ) {
     if (points.isEmpty()) {
         GrowthCard(modifier = Modifier.fillMaxWidth()) {
@@ -901,7 +1001,7 @@ private fun GrammarPage(
             )
         }
     }
-    GrowthPrimaryButton("进入理解题", onStartComprehension, emoji = "📖")
+    GrowthPrimaryButton(continueLabel, onContinue, emoji = "📖")
 }
 
 /**
@@ -1114,18 +1214,42 @@ internal fun ExpressionScreen(
 }
 
 @Composable
-private fun FinishPage(skippedCount: Int, reviewCount: Int, onFinish: () -> Unit) {
+private fun FinishPage(
+    dayPlan: LessonDayPlan?,
+    skippedCount: Int,
+    reviewCount: Int,
+    onFinish: () -> Unit,
+) {
+    val weekCompleted = dayPlan?.weekCompleted == true ||
+        (dayPlan != null && dayPlan.dayIndex >= dayPlan.dayCount)
     GrowthCard(
         modifier = Modifier.fillMaxWidth(),
         fill = GrowthColors.SunWash,
         outline = GrowthColors.Sun.copy(alpha = 0.28f),
     ) {
-        GrowthSectionTitle("这一课学完了", "🎉")
-        Text(
-            "重点词汇、读课文、分句跟读、语法讲解和完形练习都走完了。",
-            style = MaterialTheme.typography.bodyMedium,
-            color = GrowthColors.InkSoft,
-        )
+        GrowthSectionTitle(if (weekCompleted) "本周学完啦" else "今天的学习完成", "🎉")
+        if (dayPlan != null) {
+            Text(
+                "本周第 ${dayPlan.dayIndex} 天 / 共 ${dayPlan.dayCount} 天 · ${dayPlan.title}",
+                style = MaterialTheme.typography.titleMedium,
+                color = GrowthColors.PrimaryDeep,
+            )
+            Text(
+                if (weekCompleted) {
+                    "这一周的 5 天内容都走完了。下次开课会自动进入复习，不用手动切天。"
+                } else {
+                    "明天再打开课堂，会自动进入第 ${dayPlan.dayIndex + 1} 天，不用家长或老师切换。"
+                },
+                style = MaterialTheme.typography.bodyMedium,
+                color = GrowthColors.InkSoft,
+            )
+        } else {
+            Text(
+                "重点词汇、读课文、分句跟读、语法讲解和完形练习都走完了。",
+                style = MaterialTheme.typography.bodyMedium,
+                color = GrowthColors.InkSoft,
+            )
+        }
         if (skippedCount > 0) {
             Text(
                 if (reviewCount >= skippedCount) {
@@ -1143,7 +1267,7 @@ private fun FinishPage(skippedCount: Int, reviewCount: Int, onFinish: () -> Unit
             color = GrowthColors.InkSoft,
         )
     }
-    GrowthPrimaryButton("完成这堂课", onFinish, emoji = "🎉")
+    GrowthPrimaryButton("完成今天的课堂", onFinish, emoji = "🎉")
 }
 
 /** 与现有课堂一致的按住说话按钮；文本单独一份，避免影响老页面。 */

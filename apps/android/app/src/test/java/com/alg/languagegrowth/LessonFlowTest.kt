@@ -125,6 +125,38 @@ class LessonFlowTest {
     }
 
     @Test
+    fun `周计划按服务端阶段顺序执行并自动补完成页`() {
+        val day1 = LessonDayPlan(
+            dayIndex = 1,
+            dayCount = 5,
+            title = "重点词 + 整篇听读",
+            focusZh = "先学重点词",
+            stages = listOf(LessonStage.WORDS, LessonStage.PASSAGE),
+        )
+        assertEquals(
+            listOf(LessonStage.WORDS, LessonStage.PASSAGE, LessonStage.FINISH),
+            lessonStageSequence(day1),
+        )
+        assertEquals(LessonStage.FINISH, nextLessonStage(lessonStageSequence(day1), LessonStage.PASSAGE))
+    }
+
+    @Test
+    fun `周计划最后一句读完直接完成而不是进语法`() {
+        val state = LessonFlowState(stage = LessonStage.SENTENCE, sentenceIndex = 1)
+        val next = state.afterSentenceScore(
+            score = 90.0,
+            sentenceCount = 2,
+            nextStage = LessonStage.FINISH,
+        )
+        assertEquals(LessonStage.FINISH, next.stage)
+    }
+
+    @Test
+    fun `旧服务端没有日计划时保留完整课堂顺序`() {
+        assertEquals(DEFAULT_LESSON_STAGE_SEQUENCE, lessonStageSequence(null))
+    }
+
+    @Test
     fun `跟读提示显示第几次和上次分数`() {
         assertEquals("第 1 次读 · 还没有上次分数", attemptLine(0, null))
         assertEquals("第 2 次读 · 上次 80 分", attemptLine(1, 80.4))

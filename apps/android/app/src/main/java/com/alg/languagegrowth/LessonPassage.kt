@@ -19,9 +19,24 @@ internal data class LessonPassage(
     val focusWords: List<FocusWord> = emptyList(),
     /** 语法讲解；旧服务端不下发时为空，可跳过语法环节。 */
     val grammar: List<GrammarPoint> = emptyList(),
+    /** 教材单元一周节奏；旧服务端不下发时为 null，走原来的完整课堂流程。 */
+    val dayPlan: LessonDayPlan? = null,
 ) {
     val sentences: List<PassageSentence> = paragraphs.flatMap { it.sentences }
 }
+
+/** 服务端按天下发的一周节奏；客户端不自行计算天数或阶段顺序。 */
+internal data class LessonDayPlan(
+    val dayIndex: Int,
+    val dayCount: Int,
+    val title: String,
+    val focusZh: String,
+    val stages: List<LessonStage>,
+    val lockedUntilTomorrow: Boolean = false,
+    val nextUnlockAt: String = "",
+    val weekCompleted: Boolean = false,
+    val lastCompletedDay: Int = 0,
+)
 
 /** 本单元语法点：用课文例句讲清形式与用法。 */
 internal data class GrammarPoint(
@@ -89,6 +104,27 @@ internal fun parseLessonPassage(raw: JSONObject?): LessonPassage? {
         paragraphs = paragraphs,
         focusWords = parseFocusWords(raw),
         grammar = parseGrammarPoints(raw),
+        dayPlan = parseLessonDayPlan(raw.optJSONObject("dayPlan")),
+    )
+}
+
+private fun parseLessonDayPlan(raw: JSONObject?): LessonDayPlan? {
+    if (raw == null) return null
+    val stageArray = raw.optJSONArray("stages") ?: return null
+    val stages = (0 until stageArray.length()).mapNotNull { index ->
+        runCatching { LessonStage.valueOf(stageArray.optString(index).uppercase()) }.getOrNull()
+    }.filter { it != LessonStage.FINISH }
+    if (stages.isEmpty()) return null
+    return LessonDayPlan(
+        dayIndex = raw.optInt("dayIndex", 1).coerceIn(1, 7),
+        dayCount = raw.optInt("dayCount", 5).coerceIn(1, 7),
+        title = raw.cleanString("title"),
+        focusZh = raw.cleanString("focusZh"),
+        stages = stages,
+        lockedUntilTomorrow = raw.optBoolean("lockedUntilTomorrow", false),
+        nextUnlockAt = raw.cleanString("nextUnlockAt"),
+        weekCompleted = raw.optBoolean("weekCompleted", false),
+        lastCompletedDay = raw.optInt("lastCompletedDay", 0),
     )
 }
 

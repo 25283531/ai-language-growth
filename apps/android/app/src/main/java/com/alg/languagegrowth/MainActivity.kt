@@ -1252,6 +1252,7 @@ private fun GrowthApp(
                                 }
                                 // 结课成功就回到学习入口（directive 置空），孩子可以直接开始下一课。
                                 val finishedDirective = directive
+                                val finishedDay = lessonPassage?.dayPlan
                                 teacherSpeech.stop()
                                 teacherSpeech.clearPassageAudio()
                                 directive = null
@@ -1276,10 +1277,22 @@ private fun GrowthApp(
                                             speechBusy = active
                                             speechStatus = message
                                         },
-                                        texts = listOf(
-                                            "今天的课程完成啦！",
-                                            "你又坚持了一天，真棒！明天我们接着学。",
-                                        ),
+                                        texts = if (finishedDay == null) {
+                                            listOf(
+                                                "今天的课程完成啦！",
+                                                "你又坚持了一天，真棒！明天我们接着学。",
+                                            )
+                                        } else if (finishedDay.weekCompleted || finishedDay.dayIndex >= finishedDay.dayCount) {
+                                            listOf(
+                                                "今天的学习完成啦！",
+                                                "这一周的五天内容都学完了，真棒！下次我们做复习。",
+                                            )
+                                        } else {
+                                            listOf(
+                                                "本周第 ${finishedDay.dayIndex} 天的学习完成啦！",
+                                                "明天再打开课堂，会自动进入第 ${finishedDay.dayIndex + 1} 天。",
+                                            )
+                                        },
                                     )
                                 }
                                 runCatching { fetchDashboard() }
@@ -1298,7 +1311,7 @@ private fun GrowthApp(
                         "learn" -> {
                             val flowPassage = lessonPassage
                             if (flowPassage != null) {
-                                // 教材单元走新流程：整篇 → 分句 → 重点词 → 语法 → 完成。
+                                // 教材单元按服务端下发的 dayPlan 推进：每天只上当天那一段。
                                 LessonFlowHost(
                                     passage = flowPassage,
                                     playingKey = passagePlayingKey,

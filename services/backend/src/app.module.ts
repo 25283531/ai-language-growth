@@ -53,6 +53,7 @@ import { CurriculumAdminController } from './curriculum/curriculum-admin.control
 import { CurriculumGeneratorService } from './curriculum/curriculum-generator.service';
 import { CurriculumWarmupService } from './curriculum/curriculum-warmup.service';
 import { CurriculumAudioService } from './curriculum/curriculum-audio.service';
+import { UnitPacingService } from './curriculum/unit-pacing.service';
 import { LexiconService } from './curriculum/lexicon.service';
 import { LexiconProofreadService } from './curriculum/lexicon-proofread.service';
 import { ClozeService } from './curriculum/cloze.service';
@@ -113,6 +114,7 @@ import { ReplayModule } from './replay/replay.module';
     CurriculumGeneratorService,
     CurriculumWarmupService,
     CurriculumAudioService,
+    UnitPacingService,
     LexiconService,
     LexiconProofreadService,
     ClozeService,

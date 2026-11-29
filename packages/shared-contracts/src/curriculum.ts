@@ -229,6 +229,37 @@ export const focusWordAudioSchema = z.object({
 });
 export type FocusWordAudio = z.infer<typeof focusWordAudioSchema>;
 
+/** 一周单元课堂的阶段。服务端按天给出顺序，客户端只按顺序推进。 */
+export const CURRICULUM_DAY_STAGES = [
+  'WORDS',
+  'PASSAGE',
+  'SENTENCE',
+  'GRAMMAR',
+  'COMPREHENSION',
+  'CLOZE',
+  'EXPRESSION',
+] as const;
+
+export const curriculumDayPlanSchema = z.object({
+  dayIndex: z.number().int().min(1).max(7),
+  dayCount: z.number().int().min(1).max(7),
+  /** 如「前半篇跟读」，只用于展示。 */
+  title: z.string().max(200).default(''),
+  /** 今天的目标，一句话。 */
+  focusZh: z.string().max(300).default(''),
+  /** 今天的课堂阶段顺序；FINISH 不在其中，由客户端补在末尾。 */
+  stages: z.array(z.enum(CURRICULUM_DAY_STAGES)).min(1).max(7),
+  /** 今天已完成，下一次开课要等自然日切换。 */
+  lockedUntilTomorrow: z.boolean().default(false),
+  /** 次日 00:00（Asia/Shanghai）的 ISO 时间；没有锁定时为空。 */
+  nextUnlockAt: z.string().nullable().optional(),
+  /** 本周 5 天已经全部完成；再开课只做复习。 */
+  weekCompleted: z.boolean().default(false),
+  lastCompletedDay: z.number().int().min(0).max(7).default(0),
+});
+
+export type CurriculumDayPlan = z.infer<typeof curriculumDayPlanSchema>;
+
 /**
  * 开课下发的课文教学包。
  *
@@ -251,6 +282,8 @@ export const curriculumPassageSchema = passageSchema.extend({
     commonError: z.string().max(500).default(''),
     examples: z.array(z.object({ en: z.string().max(300), zh: z.string().max(300).default('') })).max(3).default([]),
   })).max(3).default([]),
+  /** 教材单元的一周节奏；旧服务端不下发时客户端走完整流程。 */
+  dayPlan: curriculumDayPlanSchema.optional(),
 });
 export type CurriculumPassage = z.infer<typeof curriculumPassageSchema>;
 

@@ -578,6 +578,10 @@ model lesson_sessions {
   currentReviewScheduleId String?
   currentDirective        Json?
   currentSpeech           Json?
+  // 教材单元课堂才有：把本次课堂绑定到单元周计划的某一天，结课据此推进。
+  unitId                  String?
+  unitContentVersion      String?
+  unitDay                 Int?
   startedAt               DateTime  @default(now())
   finishedAt              DateTime?
   summary                 String?
@@ -591,7 +595,52 @@ model lesson_sessions {
   growthSnapshot learner_growth_snapshots?
 
   @@index([learnerId, startedAt])
+  @@index([unitId, unitContentVersion])
   @@map("lesson_sessions")
+}
+
+// ========== 教材单元周节奏 ==========
+
+/// 一个单元拆成 5 个上学日；表是权威数据，服务端自动推进，客户端只读。
+model curriculum_unit_day_plans {
+  id             String   @id @default(uuid())
+  unitId         String
+  contentVersion String
+  dayIndex       Int
+  title          String
+  focusZh        String   @default("")
+  /// 课堂阶段顺序，如 ["WORDS","PASSAGE"]；FINISH 由客户端补在末尾。
+  stageSequence  String[] @default([])
+  wordKeys       String[] @default([])
+  sentenceIds    String[] @default([])
+  grammarIds     String[] @default([])
+  createdAt      DateTime @default(now())
+  updatedAt      DateTime @updatedAt
+
+  @@unique([unitId, contentVersion, dayIndex])
+  @@index([unitId, contentVersion])
+  @@map("curriculum_unit_day_plans")
+}
+
+/// 每个学习者每个单元只有一行；currentDay 由服务端按完成情况和自然日推进。
+model learner_unit_progress {
+  id              String    @id @default(uuid())
+  learnerId       String
+  unitId          String
+  contentVersion  String
+  currentDay      Int       @default(1)
+  lastCompletedDay Int      @default(0)
+  /// active | completed；completed 表示本周 5 天已经学完，只做复习。
+  status          String    @default("active")
+  startedAt       DateTime  @default(now())
+  lastCompletedAt DateTime?
+  completedAt     DateTime?
+  createdAt       DateTime  @default(now())
+  updatedAt       DateTime  @updatedAt
+
+  @@unique([learnerId, unitId])
+  @@index([learnerId, status])
+  @@map("learner_unit_progress")
 }
 
 model interaction_events {

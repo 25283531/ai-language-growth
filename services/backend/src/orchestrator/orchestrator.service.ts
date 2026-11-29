@@ -81,6 +81,7 @@ import { CurriculumKnowledgeService } from '../memory/curriculum-knowledge.servi
 import { PersonalityEngineService } from '../agents/personality-engine.service';
 import { PronunciationCoachService } from '../agents/pronunciation-coach.service';
 import { CurriculumAudioService } from '../curriculum/curriculum-audio.service';
+import { UnitPacingService } from '../curriculum/unit-pacing.service';
 import { resolveTextbookTopic } from '../curriculum/textbook-topic';
 import { selectLessonTopic } from './lesson-topic';
 
@@ -212,6 +213,7 @@ export class OrchestratorService {
     @Inject(PersonalityEngineService) private readonly personalityEngine: PersonalityEngineService,
     @Inject(PronunciationCoachService) private readonly pronunciationCoach: PronunciationCoachService,
     @Optional() private readonly curriculumAudio?: CurriculumAudioService,
+    @Optional() private readonly unitPacing?: UnitPacingService,
   ) {}
 
   /** 开课。 */
@@ -397,12 +399,42 @@ export class OrchestratorService {
     // 开课时把学习者已有能力状态一并交给客户端展示（契约 learnerState 字段）。
     const masteryStates = await this.learnerModel.getMasteryStates(input.learnerId);
     // P2-04：教材单元主题附带课文与逐句双速/拆读音频；失败不影响开课。
-    const passage = this.curriculumAudio
+    let passage = this.curriculumAudio
       ? await this.curriculumAudio.passageForTopic(topicId).catch((error) => {
           this.logger.warn(`课文教学包读取失败 ${topicId}：${error instanceof Error ? error.message : '未知错误'}`);
           return null;
         })
       : null;
+
+    // 学校教材按一周 5 天推进：这里只读数据库里的进度，并套用当天的课文切片。
+    // 家长/老师没有手动切天入口，跨天由服务端根据结课时间自动推进。
+    if (passage && this.unitPacing) {
+      try {
+        const resolved = await this.unitPacing.resolveForLesson({
+          learnerId: input.learnerId,
+          unitId: passage.unitId,
+          contentVersion: passage.contentVersion,
+          sentenceIds: passage.paragraphs.flatMap((paragraph) =>
+            paragraph.sentences.map((sentence) => sentence.id),
+          ),
+          wordKeys: passage.focusWords.map((word) => word.word),
+          grammarIds: passage.grammar.map((point) => point.id),
+        });
+        await this.prisma.lesson_sessions.update({
+          where: { id: session.id },
+          data: {
+            unitId: passage.unitId,
+            unitContentVersion: passage.contentVersion,
+            unitDay: resolved.meta.dayIndex,
+          },
+        });
+        passage = this.unitPacing.applyDayPlan(passage, resolved);
+      } catch (error) {
+        this.logger.warn(
+          `单元周计划读取失败 ${passage.unitId}：${error instanceof Error ? error.message : '未知错误'}`,
+        );
+      }
+    }
 
     return {
       lessonSessionId: session.id,
@@ -1186,6 +1218,15 @@ export class OrchestratorService {
     });
     if (!session) throw new Error(`课堂 ${lessonSessionId} 不存在`);
     if (session.learnerId !== learnerId) throw new ForbiddenException('课堂不属于该学习者');
+    // 只有真正结课才写回周进度。重复结课是幂等的；未完成不调用，所以不会跳天。
+    if (this.unitPacing && session.unitId && session.unitContentVersion && session.unitDay) {
+      await this.unitPacing.completeDay({
+        learnerId,
+        unitId: session.unitId,
+        contentVersion: session.unitContentVersion,
+        dayIndex: session.unitDay,
+      });
+    }
     if (session.status === 'finished') {
       const archived = await this.prisma.learner_growth_snapshots.findUnique({
         where: { lessonSessionId },
