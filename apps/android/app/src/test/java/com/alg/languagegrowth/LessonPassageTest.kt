@@ -94,6 +94,39 @@ class LessonPassageTest {
     }
 
     @Test
+    fun parsesServerDrivenWeekDay() {
+        val raw = JSONObject(
+            """
+            {
+              "unitId": "unit-1",
+              "topicId": "topic-1",
+              "contentVersion": "v3",
+              "title": "At the Park",
+              "dayPlan": {
+                "dayIndex": 3,
+                "dayCount": 5,
+                "title": "后半篇 + 语法",
+                "focusZh": "读完后半篇",
+                "stages": ["SENTENCE", "GRAMMAR"],
+                "lockedUntilTomorrow": false,
+                "weekCompleted": false,
+                "lastCompletedDay": 2
+              },
+              "paragraphs": [
+                {"sentences": [{"id": "s1", "en": "Hello.", "zh": "你好。", "audio": {}}]}
+              ]
+            }
+            """.trimIndent(),
+        )
+
+        val day = parseLessonPassage(raw)!!.dayPlan!!
+        assertEquals(3, day.dayIndex)
+        assertEquals(5, day.dayCount)
+        assertEquals("后半篇 + 语法", day.title)
+        assertEquals(listOf(LessonStage.SENTENCE, LessonStage.GRAMMAR), day.stages)
+    }
+
+    @Test
     fun ignoresLegacyResponseWithoutPassage() {
         assertNull(parseLessonPassage(null))
         assertNull(parseLessonPassage(JSONObject("""{"title":"No passage"}""")))
