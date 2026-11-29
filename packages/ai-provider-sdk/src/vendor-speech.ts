@@ -6,6 +6,7 @@ import type { AsrRequest, AsrResponse, TtsRequest, TtsResponse } from '@alg/shar
 import { loadAudio, resolveAudioDir, resolveAudioUrlPrefix } from './http';
 import { audioFingerprint } from './audio-fingerprint';
 import {
+  normalizeSpeechText,
   resolveEffectiveTeacherSpeed,
   splitByLanguage,
   type SpeechSegment,
@@ -187,6 +188,9 @@ export class IflytekTtsAdapter implements TtsAdapter {
 
   async invoke(request: TtsRequest): Promise<TtsResponse> {
     const started = Date.now();
+    // 弯撇号会被供应商当作分隔符，缩写从撇号处切开；统一成 ASCII 撇号再合成。
+    const text = normalizeSpeechText(request.text);
+    const normalizedRequest = text === request.text ? request : { ...request, text };
     const { apiKey = '', apiSecret = '', appId = '' } = this.config.credentials;
     if (!apiKey || !apiSecret || !appId) throw new Error('讯飞 TTS 需要 AppID、API Key 和 API Secret');
     const voice = String(this.config.options?.voice ?? request.voiceIdentity);
@@ -201,9 +205,9 @@ export class IflytekTtsAdapter implements TtsAdapter {
     const isSuperSmart = /\/v1\/private\//i.test(this.config.baseUrl);
     // 语速口径：纯英文按档位变速，中英混排固定 0.8，纯中文自然语速（见 resolveEffectiveTeacherSpeed）。
     // 切段只用于选音色，不再逐段算不同的速度，否则混排句会被拆成一快一慢。
-    const segments = splitByLanguage(request.text);
+    const segments = splitByLanguage(text);
     if (!segments.length) throw new Error('讯飞 TTS 的文本为空');
-    const effective = resolveEffectiveTeacherSpeed(request.text, request.voice.teacherSpeed ?? 1);
+    const effective = resolveEffectiveTeacherSpeed(text, request.voice.teacherSpeed ?? 1);
     // 含英文的句子走英文发音人 vimary，必须用它的标定；纯中文保持自然语速 50。
     // 整句只取一个速度，避免混排句被拆成一快一慢。
     const hasEnglish = segments.some((segment) => segment.language === 'en');
@@ -273,7 +277,7 @@ export class IflytekTtsAdapter implements TtsAdapter {
     // 文件名指纹统一走共享纯函数：纳入课程作用域/音色版本/模型族、补齐
     // voiceStyle/pronunciationMode、移除 pauseAfterSentenceMs。不同课程同文本
     // 必得不同指纹；同一课程不同用户/时间得到相同指纹。
-    const fingerprint = audioFingerprint(request, {
+    const fingerprint = audioFingerprint(normalizedRequest, {
       speed: speeds.join(','),
       voice: this.config.options?.voice ?? request.voiceIdentity,
       modelAlias: this.config.modelAlias ?? '',
@@ -297,7 +301,7 @@ export class IflytekTtsAdapter implements TtsAdapter {
     // 保留 existsSync 跳过写盘：由于指纹现在含 scope 与 voiceProfileVersion，
     // 升版本会自然生成新文件，不再静默复用旧音频。
     if (!existsSync(path)) writeFileSync(path, bytes);
-    return { audioRef: `${resolveAudioUrlPrefix()}/${fileName}`, characters: [...request.text].length, latencyMs: Date.now() - started, providerAlias: this.alias, modelAlias: this.config.modelAlias ?? 'iflytek-tts', cached: false };
+    return { audioRef: `${resolveAudioUrlPrefix()}/${fileName}`, characters: [...text].length, latencyMs: Date.now() - started, providerAlias: this.alias, modelAlias: this.config.modelAlias ?? 'iflytek-tts', cached: false };
   }
 }
 

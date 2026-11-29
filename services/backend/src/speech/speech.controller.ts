@@ -13,7 +13,7 @@ import type { Request } from 'express';
 import { z } from 'zod';
 import { ModelRouterImpl } from '@alg/model-router';
 import type { UsageRecord } from '@alg/shared-contracts';
-import { resolveLiveServices, resolveTtsProtocol } from '@alg/ai-provider-sdk';
+import { normalizeSpeechText, resolveLiveServices, resolveTtsProtocol } from '@alg/ai-provider-sdk';
 import { AiGatewayService } from '../ai-gateway/ai-gateway.service';
 import { SpeechQuotaService } from '../usage/speech-quota.service';
 import { AuthService, extractBearerToken } from '../auth/auth.service';
@@ -331,7 +331,9 @@ export class SpeechController {
       scope: 'PRIVATE_DYNAMIC' as const,
       topicId: scope?.topicId ?? '',
       contentId: scope?.contentId ?? '',
-      contentVersion: scope?.contentVersion ?? createHash('sha256').update(text).digest('hex'),
+      // 文本哈希兜底也必须先归一化撇号，否则同句的 ASCII/弯撇号会各存一份音频。
+      contentVersion: scope?.contentVersion
+        ?? createHash('sha256').update(normalizeSpeechText(text)).digest('hex'),
       learnerId,
       ...(scope?.lessonSessionId ? { lessonSessionId: scope.lessonSessionId } : {}),
     };

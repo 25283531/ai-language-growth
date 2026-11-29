@@ -47,6 +47,19 @@ export type SpeechLanguage = 'zh' | 'en';
  *  - 纯中文（有汉字、没有拉丁字母）→ 中文；
  *  - 中英混排 → 沿用配置值，由适配器按段切分处理。
  */
+/**
+ * 统一英文缩写的撇号形态。
+ *
+ * 教学文本可能来自教材导入、LLM 生成或家长手填，同一个 They're 可能带
+ * ASCII 撇号（U+0027）或弯撇号（U+2019）。多数 TTS 供应商只把 ASCII 撇号
+ * 当作单词内部字符；弯撇号会被当成分隔符，把 They're 读成 "they re"、
+ * I'll 读成 "I l"。因此合成前必须归一化，缓存键也必须基于归一化后的文本，
+ * 否则同一句话会因撇号形态不同生成两份音频。
+ */
+export function normalizeSpeechText(text: string): string {
+  return (text ?? '').replace(/[\u2018\u2019\u02bc\uff07\u00b4]/g, "'");
+}
+
 export function resolvePrimaryLanguage(text: string, configured?: number): number {
   const body = (text ?? '').trim();
   if (!body) return configured ?? 1;

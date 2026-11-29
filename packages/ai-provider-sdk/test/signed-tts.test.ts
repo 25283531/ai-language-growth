@@ -266,6 +266,24 @@ describe('签名型 TTS 适配器', () => {
     assert.equal(body.Text, text);
   });
 
+  it('弯撇号统一成 ASCII 撇号后再合成，缩写不会被拆开', async () => {
+    const bodies: Array<Record<string, unknown>> = [];
+    stubFetch((init) => {
+      bodies.push(JSON.parse(String(init?.body)) as Record<string, unknown>);
+      return jsonResponse({ Response: { Audio: mp3Bytes().toString('base64') } });
+    });
+    // 教材导入/LLM 生成常带弯撇号 U+2019，供应商会把它当分隔符。
+    const text = '听一听。They’re here. I’ll go.';
+    const result = await new SignedJsonTtsAdapter(adapterOptions({ primaryLanguage: 1 })).invoke(
+      request(text),
+    );
+
+    const sent = bodies.map((body) => String(body.Text)).join('');
+    assert.equal(sent, "听一听。They're here. I'll go.");
+    assert.ok(!sent.includes('’'));
+    assert.equal(result.characters, [...text].length);
+  });
+
   it('纯中文讲解沿用配置的中文主语言', async () => {
     let body: Record<string, unknown> = {};
     stubFetch((init) => {

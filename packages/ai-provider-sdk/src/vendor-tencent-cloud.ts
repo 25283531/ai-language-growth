@@ -6,6 +6,7 @@ import type { AsrAdapter, ProviderCapabilities, ProviderPricing, TtsAdapter } fr
 import { loadAudio, resolveAudioDir, resolveAudioUrlPrefix } from './http';
 import { audioFingerprint } from './audio-fingerprint';
 import {
+  normalizeSpeechText,
   resolveEffectiveTeacherSpeed,
   resolvePrimaryLanguage,
   splitByLanguage,
@@ -122,14 +123,17 @@ export class TencentCloudTtsAdapter implements TtsAdapter {
 
   async invoke(request: TtsRequest): Promise<TtsResponse> {
     const started = Date.now();
+    // 弯撇号会被供应商当作分隔符，缩写从撇号处切开；统一成 ASCII 撇号再合成。
+    const text = normalizeSpeechText(request.text);
+    const normalizedRequest = text === request.text ? request : { ...request, text };
     const codec = String(this.config.options?.codec ?? 'mp3');
     const voiceType = Number(this.config.options?.voiceType ?? 101001);
     const sampleRate = Number(this.config.options?.sampleRate ?? 16000);
     const configuredPrimaryLanguage = Number(this.config.options?.primaryLanguage ?? 1);
     const volume = Number(this.config.options?.volume ?? 0);
     // 语速口径统一：纯英文按档变速，混排固定 0.8，纯中文自然语速。切段只用于选音色。
-    const effective = resolveEffectiveTeacherSpeed(request.text, request.voice.teacherSpeed ?? 1);
-    const segments = splitByLanguage(request.text);
+    const effective = resolveEffectiveTeacherSpeed(text, request.voice.teacherSpeed ?? 1);
+    const segments = splitByLanguage(text);
     if (!segments.length) throw new Error('腾讯云 TTS 的文本为空');
     // PrimaryLanguage 是整次请求的全局参数，不是逐字识别。混排句里必须
     // 按每一段自己的语言选择：英文段用英文主语言，中文段用中文主语言。
@@ -159,7 +163,7 @@ export class TencentCloudTtsAdapter implements TtsAdapter {
     // 文件名指纹统一走共享纯函数：纳入课程作用域/音色版本/模型族、补齐
     // voiceStyle/pronunciationMode、移除 pauseAfterSentenceMs。不同课程同文本
     // 必得不同指纹；同一课程不同用户/时间得到相同指纹。
-    const fingerprint = audioFingerprint(request, {
+    const fingerprint = audioFingerprint(normalizedRequest, {
       speed: speedValue,
       voice: voiceType,
       modelAlias: this.config.modelAlias ?? '',
@@ -174,7 +178,7 @@ export class TencentCloudTtsAdapter implements TtsAdapter {
     if (!existsSync(path)) writeFileSync(path, bytes);
     return {
       audioRef: `${resolveAudioUrlPrefix()}/${fileName}`,
-      characters: [...request.text].length,
+      characters: [...text].length,
       latencyMs: Date.now() - started,
       providerAlias: this.alias,
       modelAlias: this.config.modelAlias ?? 'tencent-tts',

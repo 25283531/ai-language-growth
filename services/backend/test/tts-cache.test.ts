@@ -116,6 +116,22 @@ describe('服务端 TTS 缓存', () => {
     assert.equal(stats.hitRate, 0.5);
   });
 
+  it('弯撇号与 ASCII 撇号命中同一缓存，供应商只收到 ASCII', async () => {
+    const { gateway, calls } = makeGateway();
+    await gateway.ttsWithResult(
+      { text: 'They’re here. I’ll go.', voice, voiceIdentity: 'teacher_default' },
+      decision,
+    );
+    const hit = await gateway.peekTtsCache({
+      text: "They're here. I'll go.",
+      voice,
+      voiceIdentity: 'teacher_default',
+    });
+
+    assert.deepEqual(calls, ["They're here. I'll go."], '供应商不能收到弯撇号');
+    assert.equal(hit?.cached, true, '同一句的两种撇号形态必须复用同一份音频');
+  });
+
   it('语速、音色或文本变化使用不同缓存键', async () => {
     const { gateway, calls } = makeGateway();
     await gateway.ttsWithResult({ text: 'hello', voice, voiceIdentity: 'teacher_default' }, decision);

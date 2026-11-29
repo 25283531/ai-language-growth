@@ -39,6 +39,7 @@ import {
   IflytekAsrAdapter,
   TencentCloudAsrAdapter,
   TencentCloudTtsAdapter,
+  normalizeSpeechText,
   resolveAudioDir,
 } from '@alg/ai-provider-sdk';
 import type {
@@ -543,9 +544,13 @@ export class AiGatewayService implements AiGateway, OnModuleInit {
     return textBypassesTtsCache(text, this.cacheBypassLangs);
   }
 
-  private normalizeTtsRequest(request: TtsRequest): NormalizedTtsRequest {    const s = request.cacheScope;
+  private normalizeTtsRequest(request: TtsRequest): NormalizedTtsRequest {
+    const s = request.cacheScope;
     return {
       ...request,
+      // 弯撇号会被供应商当成分隔符，缩写会被拆成两个词读；
+      // 在缓存键与实际合成前统一成 ASCII 撇号，保证同句只保留一份音频。
+      text: normalizeSpeechText(request.text),
       voice: {
         // 量化语速：有限档位才能让不同学习者命中同一课程级缓存（见 quantizeTeacherSpeed）。
         teacherSpeed: quantizeTeacherSpeed(request.voice.teacherSpeed ?? 0.65),

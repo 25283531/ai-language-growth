@@ -25,7 +25,7 @@ import {
   type HttpServiceOptions,
 } from './http';
 import { audioFingerprint } from './audio-fingerprint';
-import { resolvePrimaryLanguage, splitByLanguage } from './language-speed';
+import { normalizeSpeechText, resolvePrimaryLanguage, splitByLanguage } from './language-speed';
 
 /** 签名型协议特有的配置项，全部由 .env 注入。 */
 export interface SignedTtsOptions extends HttpServiceOptions {
@@ -226,12 +226,16 @@ export class SignedJsonTtsAdapter implements TtsAdapter {
     if (!baseUrl) throw new Error(`adapter ${this.alias} 缺少 baseUrl 配置`);
     if (!secretId || !secretKey) throw new Error(`adapter ${this.alias} 缺少签名凭据配置`);
 
+    // 供应商只把 ASCII 撇号当单词内部字符；弯撇号会被切开读。
+    // 归一化后再做长度校验、分段和指纹，保证同一句不同撇号形态命中同一份缓存。
+    const text = normalizeSpeechText(request.text);
+    const normalizedRequest = text === request.text ? request : { ...request, text };
     // 该协议单次合成有字数上限：150 个汉字（全角标点计汉字）或 500 个字母
     // （半角标点计字母）。超出时必须显式失败，绝不静默截断教学文本。
-    const cjkCount = (request.text.match(/[\u3400-\u9fff\u3000-\u303f\uff00-\uffef]/g) ?? []).length;
-    if (cjkCount > 150 || request.text.length > 500) {
+    const cjkCount = (text.match(/[\u3400-\u9fff\u3000-\u303f\uff00-\uffef]/g) ?? []).length;
+    if (cjkCount > 150 || text.length > 500) {
       throw new Error(
-        `adapter ${this.alias} 文本超出单次合成上限 (汉字=${cjkCount}, 总字符=${request.text.length})`,
+        `adapter ${this.alias} 文本超出单次合成上限 (汉字=${cjkCount}, 总字符=${text.length})`,
       );
     }
 
@@ -255,7 +259,7 @@ export class SignedJsonTtsAdapter implements TtsAdapter {
       throw new Error(`adapter ${this.alias} 不支持的模型类型 ${modelType}`);
     }
     const audioField = this.options.audioField ?? 'Audio';
-    const segments = splitByLanguage(request.text);
+    const segments = splitByLanguage(text);
     if (!segments.length) throw new Error(`adapter ${this.alias} 文本为空`);
     // PrimaryLanguage 是整次请求的全局参数。混排文本不能整段沿用配置值：
     // 中文引导 + 英文缩写必须按段分别选择主语言，否则英文段仍会被中文
@@ -361,7 +365,7 @@ export class SignedJsonTtsAdapter implements TtsAdapter {
     // voiceStyle/pronunciationMode、移除 pauseAfterSentenceMs。协议/动作/服务/
     // 区域等仍作为适配器特有维度纳入：换供应商或换音色档位后，相同文本不会
     // 错误命中上一家留下的缓存文件；不同课程同文本也必得不同指纹。
-    const fingerprint = audioFingerprint(request, {
+    const fingerprint = audioFingerprint(normalizedRequest, {
       speed,
       voice,
       modelAlias: this.options.modelAlias ?? '',
@@ -392,7 +396,7 @@ export class SignedJsonTtsAdapter implements TtsAdapter {
       audioRef: `${this.options.audioUrlPrefix ?? AUDIO_URL_PREFIX}/${fileName}`,
       // 供应商按「字符」计费，不是按 UTF-8 字节；中文话术用字节数会高估约 3 倍。
       // 按 Unicode 码点计数，与计费口径一致（1 汉字 / 1 字母 / 1 标点 = 1）。
-      characters: [...request.text].length,
+      characters: [...text].length,
       latencyMs: Date.now() - started,
       providerAlias: this.alias,
       modelAlias: this.options.modelAlias ?? 'signed-json-audio',
