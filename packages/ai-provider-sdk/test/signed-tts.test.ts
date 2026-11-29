@@ -236,6 +236,31 @@ describe('签名型 TTS 适配器', () => {
     );
   });
 
+  it('纯英文缩写强制英文主语言，避免撇号处被中文分词切开', async () => {
+    let body: Record<string, unknown> = {};
+    stubFetch((init) => {
+      body = JSON.parse(String(init?.body)) as Record<string, unknown>;
+      return jsonResponse({ Response: { Audio: mp3Bytes().toString('base64') } });
+    });
+    // 全角逗号也算英文标点，不能因为标点把主语言判成中文。
+    const text = "I'll show you，they're here. It's mine.";
+    await new SignedJsonTtsAdapter(adapterOptions({ primaryLanguage: 1 })).invoke(request(text));
+
+    assert.equal(body.PrimaryLanguage, 2);
+    assert.equal(body.Text, text);
+  });
+
+  it('纯中文讲解沿用配置的中文主语言', async () => {
+    let body: Record<string, unknown> = {};
+    stubFetch((init) => {
+      body = JSON.parse(String(init?.body)) as Record<string, unknown>;
+      return jsonResponse({ Response: { Audio: mp3Bytes().toString('base64') } });
+    });
+    await new SignedJsonTtsAdapter(adapterOptions({ primaryLanguage: 1 })).invoke(request('听一听，然后跟读。'));
+
+    assert.equal(body.PrimaryLanguage, 1);
+  });
+
   it('超过单次合成上限的中文文本必须拒绝，不静默截断', async () => {
     stubFetch(() => jsonResponse({ Response: { Audio: mp3Bytes().toString('base64') } }));
     await assert.rejects(

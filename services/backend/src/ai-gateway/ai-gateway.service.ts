@@ -1009,6 +1009,11 @@ export class AiGatewayService implements AiGateway, OnModuleInit {
     request: PronunciationRequest,
     decision: RoutingDecision,
   ): Promise<PronunciationResponse> {
+    // 真实发音评测已经配置时，绝不允许回落到 Mock 分数。
+    // Mock 对任何有音频的请求都会返回 92/62 一类的固定分，孩子读得不准
+    // 也可能拿到“高分”，比没有分更伤害教学判断。此时宁可明确报不可用。
+    const hasLivePronunciation = !decision.providerAlias.startsWith('mock_')
+      || this.pronunciationCandidates.some((alias) => !alias.startsWith('mock_'));
     const outcome = await this.callWithFallback<PronunciationResponse>(
       'pronunciation',
       decision,
@@ -1016,10 +1021,13 @@ export class AiGatewayService implements AiGateway, OnModuleInit {
         ...request,
         ...(timeoutMs ? { timeoutMs: Math.min(request.timeoutMs ?? timeoutMs, timeoutMs) } : {}),
       }),
-      // 与 ASR/TTS 一致：Router 判 L0 时仍可用零成本 Mock 发音评估，
-      // 不能因缺少兜底别名把本地 mock 链路打成 500。
-      'mock_pronunciation',
+      // 开发/演示模式（没有配置真实发音评测）仍保留 Mock 兜底；
+      // live 配置下由下面的显式检查拦截 Mock 结果。
+      hasLivePronunciation ? undefined : 'mock_pronunciation',
     );
+    if (hasLivePronunciation && outcome.result.providerAlias.startsWith('mock_')) {
+      throw new Error('发音评测供应商全部不可用，未返回真实分数');
+    }
     return outcome.result;
   }
 

@@ -159,7 +159,8 @@ export function scoreSingleWordAudio(
   const byPhoneme = typeof phonemeErrorRate === 'number' && Number.isFinite(phonemeErrorRate)
     ? 100 * (1 - Math.min(1, Math.max(0, phonemeErrorRate)))
     : 0;
-  return clampScore(Math.max(byDistance, byPhoneme, 30));
+  // 不再给 30 分保底：距离很大就是读错了，保底会让“读错”看起来像“勉强及格”。
+  return clampScore(Math.max(byDistance, byPhoneme));
 }
 
 /**
@@ -176,6 +177,23 @@ export function calibrateModelscopeScore(rawScore: number): number {
   const raw = Math.max(0, Math.min(100, rawScore));
   if (raw <= 40) return clampScore(95 * Math.pow(raw / 40, 1.5));
   return clampScore(95 + (5 * (raw - 40)) / 60);
+}
+
+/**
+ * 合并供应商标定分与错误统计分。
+ *
+ * 标定分是主信号（连续、稳定），错误统计只做 25% 的修正：
+ * errors 为空时不能因此判 100，转写为空时也不能因此判 0。
+ * 两者都没有则返回 null，由调用方明确报“未返回分数”。
+ */
+export function combineModelscopeTeachingScore(
+  rawScore: number | null,
+  errorScore: number | null,
+): number | null {
+  const calibrated = rawScore === null ? null : calibrateModelscopeScore(rawScore);
+  if (calibrated === null) return errorScore === null ? null : clampScore(errorScore);
+  if (errorScore === null) return calibrated;
+  return clampScore(calibrated * 0.75 + errorScore * 0.25);
 }
 
 /**
@@ -208,8 +226,16 @@ export class ModelScopeAssessAdapter implements PronunciationAdapter {
     const started = Date.now();
     const audio = await loadAudio(request.audioRef);
     const form = new FormData();
-    const fileName = audio.mime === 'audio/wav' ? 'recording.wav' : 'recording.mp3';
-    form.append('file', new Blob([audio.bytes], { type: audio.mime || 'audio/mpeg' }), fileName);
+    // 文件名要与真实容器一致：m4a 不能伪装成 mp3，否则服务端按扩展名
+    // 选择解码器时会失败，返回空转写，最终被当成 0 分。
+    const extension = audio.mime.includes('wav')
+      ? 'wav'
+      : audio.mime.includes('mp4') || audio.mime.includes('m4a') || audio.mime.includes('aac')
+        ? 'm4a'
+        : audio.mime.includes('ogg') || audio.mime.includes('opus')
+          ? 'ogg'
+          : 'mp3';
+    form.append('file', new Blob([audio.bytes], { type: audio.mime || 'audio/mpeg' }), `recording.${extension}`);
     form.append('text', request.targetText);
 
     const response = await fetch(endpoint(this.config.baseUrl, 'assess'), {
@@ -240,18 +266,32 @@ export class ModelScopeAssessAdapter implements PronunciationAdapter {
     };
     const errors = raw.differences?.errors ?? [];
     const targetWords = request.targetText.trim().split(/\s+/).filter(Boolean).length || 1;
-    const wordErrorRate = typeof raw.differences?.word_error_rate === 'number'
-      ? raw.differences.word_error_rate
-      : errors.length / targetWords;
-    // 句子按词错率标定；单个单词没有中间态，改按音素距离给分，避免差一个音就 0 分。
-    const baseScore = 100 * (1 - Math.min(1, Math.max(0, wordErrorRate)));
-    const teaching = targetWords === 1
+    // 供应商的原始 score 是连续信号，必须作为主依据；errors 只用来定位错音。
+    // 旧逻辑只用 errors：没有报错就当成 100 分（读错但模型没对齐也满分），
+    // 转写为空又直接判 0 分（读得标准但识别失败也零分），所以分数忽高忽低。
+    const rawScore = typeof raw.score === 'number' && Number.isFinite(raw.score)
+      ? Math.max(0, Math.min(100, raw.score))
+      : null;
+    const explicitWordErrorRate = typeof raw.differences?.word_error_rate === 'number'
+      ? Math.max(0, Math.min(1, raw.differences.word_error_rate))
+      : null;
+    const derivedWordErrorRate = errors.length ? Math.min(1, errors.length / targetWords) : null;
+    const wordErrorRate = explicitWordErrorRate ?? derivedWordErrorRate;
+    const errorBased = wordErrorRate === null ? null : 100 * (1 - wordErrorRate);
+    const singleErrorBased = targetWords === 1 && errors.length
       ? scoreSingleWordAudio(
-          errors.length === 0 ? 0 : Math.max(1, errors[0]?.phone_distance ?? 1),
+          Math.max(1, errors[0]?.phone_distance ?? 1),
           raw.differences?.phoneme_error_rate ?? null,
           typeof raw.transcribe === 'string' ? raw.transcribe : undefined,
         )
-      : calibrateModelscopeScore(baseScore);
+      : null;
+    // 原始分与错误统计都有时按 3:1 融合：原始分决定整体水平，
+    // 错误统计只做小幅修正，避免 errors 为空时把分数抬到 100。
+    const secondary = targetWords === 1 ? singleErrorBased : errorBased;
+    const teaching = combineModelscopeTeachingScore(rawScore, secondary);
+    if (teaching === null) {
+      throw new Error('魔搭发音评测未返回可用分数');
+    }
 
     const units: PronunciationResponse['units'] = [];
     for (const error of errors) {

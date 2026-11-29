@@ -20,6 +20,7 @@ import { PrismaService } from '../prisma/prisma.service';
 import { LexiconService } from './lexicon.service';
 import { validateTextbookUnitContent, type TextbookUnitQcResult } from './textbook-unit-qc';
 import { resolveTextbookUnitMapping, schoolModuleForSkillNode, type StoredTextbookUnitMapping } from './textbook-mapping';
+import { filterAutoVocabularyWords } from './teaching-vocabulary';
 
 /**
  * 教材课文资源生成管线。
@@ -733,9 +734,13 @@ export class TextbookUnitService {
   ): Promise<TextbookUnitContent['vocabulary']> {
     const passageText = sentences.map((sentence) => sentence.en).join(' ');
     const blocked = autoVocabularyBlocked(passageText);
+    const explicitWords = new Set(toStringArray(asRecord(unit.metadata).words).map(normalizeWord));
     const words = seedWords.length
       ? seedWords
-      : extractPassageWords(passageText).filter((word) => !blocked.has(word));
+      : filterAutoVocabularyWords(
+          extractPassageWords(passageText).filter((word) => !blocked.has(word)),
+          { lexiconAvailable: false, hasEntry: () => false },
+        );
     if (!words.length) return [];
     const lookup: Map<string, LexiconLookupEntry> = this.lexicon
       ? await this.lexicon.lookupMany(words, {
@@ -750,6 +755,13 @@ export class TextbookUnitService {
 
     // 教材词可以无条件入库，但不能绕过儿童安全标记进入课文词卡。
     // 未命中词库的词仍交给 AI/空字段补齐，避免把“未知”误判为不安全。
+    const autoWords = new Set(filterAutoVocabularyWords(
+      words.filter((word) => !explicitWords.has(normalizeWord(word))),
+      {
+        lexiconAvailable: lookup.size > 0,
+        hasEntry: (word) => lookup.has(word),
+      },
+    ));
     const safeWords = words.filter((word) => {
       const normalized = normalizeWord(word);
       const entry = lookup.get(normalized);
@@ -761,7 +773,9 @@ export class TextbookUnitService {
         });
         return false;
       }
-      return true;
+      // 教师手填的教材词保留；自动抽取的词必须不是人名/中文借词，
+      // 且尽量能在儿童词库命中。词库整体不可用时只走黑名单，避免误清空。
+      return explicitWords.has(normalized) || autoWords.has(normalized);
     });
 
     const vocabulary = safeWords.map((word) => {
@@ -1438,14 +1452,18 @@ function buildSeedWords(
 ): string[] {
   const fromMetadata = toStringArray(metadata.words);
   const blocked = autoVocabularyBlocked(passage);
-  const fromPrevious = previous
-    .flatMap((sentence) => sentence.keyWords ?? [])
-    .filter((word) => !blocked.has(normalizeWord(word)));
+  const fromPrevious = filterAutoVocabularyWords(
+    previous.flatMap((sentence) => sentence.keyWords ?? []).filter((word) => !blocked.has(normalizeWord(word))),
+    { lexiconAvailable: false, hasEntry: () => false },
+  );
   // 教材词优先；自动补充时排除人名、称呼和语气词，避免把对话角色当成学习词。
   const source = [
     ...fromMetadata,
     ...fromPrevious,
-    ...extractPassageWords(passage).filter((word) => !blocked.has(word)),
+    ...filterAutoVocabularyWords(
+      extractPassageWords(passage).filter((word) => !blocked.has(word)),
+      { lexiconAvailable: false, hasEntry: () => false },
+    ),
   ];
   const seen = new Set<string>();
   const output: string[] = [];

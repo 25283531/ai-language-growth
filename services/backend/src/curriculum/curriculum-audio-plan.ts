@@ -1,3 +1,4 @@
+import { isNonTeachingVocabularyWord } from './teaching-vocabulary';
 import type {
   AudioSpeedTier,
   CurriculumPassage,
@@ -124,7 +125,7 @@ export function selectFocusWords(
   const keyWordSet = new Set(sentences.flatMap((sentence) => sentence.keyWords).map(lower));
   const vocabulary = new Map(
     content.vocabulary
-      .filter((entry) => WORD_RE.test(entry.word.trim()))
+      .filter((entry) => WORD_RE.test(entry.word.trim()) && !isNonTeachingVocabularyWord(entry.word))
       .map((entry) => [lower(entry.word), entry]),
   );
   const candidates = new Map<string, FocusWordSelection & { score: number }>();
@@ -132,7 +133,7 @@ export function selectFocusWords(
   const addCandidate = (wordRaw: string, entry?: TextbookUnitContent['vocabulary'][number], index = 99) => {
     const word = wordRaw.trim();
     const key = lower(word);
-    if (!WORD_RE.test(word) || word.length > 32) return;
+    if (!WORD_RE.test(word) || word.length > 32 || isNonTeachingVocabularyWord(word)) return;
     const existing = candidates.get(key);
     const syllables = entry?.syllables?.length
       ? normalizeSyllables(word, entry.syllables)

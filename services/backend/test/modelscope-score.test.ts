@@ -1,7 +1,11 @@
 import assert from 'node:assert/strict';
 import { describe, it } from 'node:test';
 
-import { calibrateModelscopeScore, scoreSingleWordAudio } from '@alg/ai-provider-sdk';
+import {
+  calibrateModelscopeScore,
+  combineModelscopeTeachingScore,
+  scoreSingleWordAudio,
+} from '@alg/ai-provider-sdk';
 
 /**
  * openpronounce 分数标定：中文母语者 40 分按母语水平标为 95；
@@ -40,9 +44,9 @@ describe('modelscope 单词评测分', () => {
     assert.equal(scoreSingleWordAudio(3, null, 'mother'), 40);
   });
 
-  it('同一段发音不再跳到 0 分：距离大时给 30 分底', () => {
-    assert.equal(scoreSingleWordAudio(5, null, 'mother'), 30);
-    assert.equal(scoreSingleWordAudio(9, null, 'mother'), 30);
+  it('距离大就是读错，不再给 30 分保底', () => {
+    assert.equal(scoreSingleWordAudio(5, null, 'mother'), 0);
+    assert.equal(scoreSingleWordAudio(9, null, 'mother'), 0);
   });
 
   it('音素错误率更低时取较高分，避免距离波动导致 0/100', () => {
@@ -53,5 +57,25 @@ describe('modelscope 单词评测分', () => {
   it('完全没听到声音才是 0 分', () => {
     assert.equal(scoreSingleWordAudio(1, null, ''), 0);
     assert.equal(scoreSingleWordAudio(1, null, '   '), 0);
+  });
+});
+
+/** 真实 /assess 响应里 errors 可能为空，不能把空 errors 当成满分。 */
+describe('modelscope 总分融合', () => {
+  it('errors 为空时跟随原始分，不再直接给 100', () => {
+    assert.equal(combineModelscopeTeachingScore(40, null), 95);
+    assert.equal(combineModelscopeTeachingScore(20, null), 34);
+  });
+
+  it('转写为空但原始分正常时不会被判 0', () => {
+    assert.equal(combineModelscopeTeachingScore(96, null), 100);
+  });
+
+  it('原始分低且音素距离大时，错误统计不会把分数抬高', () => {
+    assert.ok((combineModelscopeTeachingScore(10, 0) ?? 0) < 50);
+  });
+
+  it('没有原始分也没有错误统计时明确返回 null', () => {
+    assert.equal(combineModelscopeTeachingScore(null, null), null);
   });
 });

@@ -2,6 +2,8 @@ package com.alg.languagegrowth
 
 import android.Manifest
 import android.content.pm.PackageManager
+import android.media.AudioFormat
+import android.media.AudioRecord
 import android.media.MediaPlayer
 import android.media.MediaRecorder
 import android.util.Base64
@@ -13,7 +15,9 @@ import androidx.activity.compose.setContent
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.core.content.ContextCompat
 import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.foundation.gestures.detectTapGestures
+import androidx.compose.foundation.gestures.awaitEachGesture
+import androidx.compose.foundation.gestures.awaitFirstDown
+import androidx.compose.foundation.gestures.waitForUpOrCancellation
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
@@ -52,6 +56,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
@@ -79,8 +84,14 @@ import kotlin.math.roundToInt
 private const val OFFICIAL_API = "https://152.136.230.132:3000/api/v1"
 
 class MainActivity : ComponentActivity() {
-    private var recorder: MediaRecorder? = null
+    // 发音评测统一录 16k 单声道 WAV：腾讯 SOE 只支持 pcm/wav/mp3，
+    // 以前用 MediaRecorder 录 m4a，服务端把 m4a 当 WAV 上传，
+    // 供应商解码失败就会返回 0 分或乱分。
+    private var audioRecord: AudioRecord? = null
+    private var recordingThread: Thread? = null
+    private var recordingOutput: java.io.ByteArrayOutputStream? = null
     private var recordingPath: String? = null
+    @Volatile private var recordingActive = false
     private var lastRecordingPath: String? = null
     private var playback: MediaPlayer? = null
     private var audioPermissionGranted by mutableStateOf(false)
@@ -95,23 +106,96 @@ class MainActivity : ComponentActivity() {
     }
 
     fun startRecording(): String {
-        val file = java.io.File(cacheDir, "classroom-${System.currentTimeMillis()}.m4a")
-        val created = if (android.os.Build.VERSION.SDK_INT >= 31) MediaRecorder(this) else @Suppress("DEPRECATION") MediaRecorder()
-        created.setAudioSource(MediaRecorder.AudioSource.MIC)
-        created.setOutputFormat(MediaRecorder.OutputFormat.MPEG_4)
-        created.setAudioEncoder(MediaRecorder.AudioEncoder.AAC)
-        created.setOutputFile(file.absolutePath)
-        created.prepare(); created.start()
-        recorder = created; recordingPath = file.absolutePath
+        // 防御重复按下：已经在录就复用当前文件，不另起一条录音线程。
+        recordingPath?.let { if (audioRecord != null) return it }
+        val sampleRate = 16_000
+        val channel = AudioFormat.CHANNEL_IN_MONO
+        val encoding = AudioFormat.ENCODING_PCM_16BIT
+        val minBuffer = AudioRecord.getMinBufferSize(sampleRate, channel, encoding)
+        if (minBuffer <= 0) error("录音设备不支持 16k 单声道录音")
+        val bufferSize = maxOf(minBuffer, sampleRate * 2)
+        val created = if (android.os.Build.VERSION.SDK_INT >= 31) {
+            AudioRecord.Builder()
+                .setAudioSource(MediaRecorder.AudioSource.MIC)
+                .setAudioFormat(
+                    AudioFormat.Builder()
+                        .setEncoding(encoding)
+                        .setSampleRate(sampleRate)
+                        .setChannelMask(channel)
+                        .build(),
+                )
+                .setBufferSizeInBytes(bufferSize)
+                .build()
+        } else {
+            @Suppress("DEPRECATION")
+            AudioRecord(MediaRecorder.AudioSource.MIC, sampleRate, channel, encoding, bufferSize)
+        }
+        if (created.state != AudioRecord.STATE_INITIALIZED) {
+            created.release()
+            error("录音设备初始化失败")
+        }
+        val file = java.io.File(cacheDir, "classroom-${System.currentTimeMillis()}.wav")
+        val output = java.io.ByteArrayOutputStream()
+        created.startRecording()
+        audioRecord = created
+        recordingOutput = output
+        recordingPath = file.absolutePath
+        recordingActive = true
+        recordingThread = Thread {
+            val buffer = ByteArray(bufferSize)
+            try {
+                while (recordingActive) {
+                    val read = created.read(buffer, 0, buffer.size)
+                    if (read > 0) output.write(buffer, 0, read) else if (read < 0) break
+                }
+            } catch (_: Exception) {
+                // stop() 会打断 read()；异常不代表录音失败，由 stopRecording 统一收尾。
+            }
+        }.also { it.start() }
         return file.absolutePath
     }
 
     fun stopRecording(): Pair<String, Long> {
-        val current = recorder ?: error("当前没有录音")
+        val current = audioRecord ?: error("当前没有录音")
         val path = recordingPath ?: error("录音文件不存在")
-        current.stop(); current.release(); recorder = null; recordingPath = null
+        recordingActive = false
+        try { current.stop() } catch (_: Exception) {}
+        recordingThread?.join(1_000)
+        recordingThread = null
+        try { current.release() } catch (_: Exception) {}
+        audioRecord = null
+        val pcm = recordingOutput?.toByteArray() ?: ByteArray(0)
+        recordingOutput = null
+        recordingPath = null
+        if (pcm.isEmpty()) error("这次没有录到声音")
+        writeWav(java.io.File(path), pcm)
         lastRecordingPath = path
         return path to java.io.File(path).length()
+    }
+
+    /** 写标准 44 字节 WAV 头，采样率 16k、单声道、16-bit PCM。 */
+    private fun writeWav(file: java.io.File, pcm: ByteArray) {
+        val sampleRate = 16_000
+        val channels = 1
+        val bitsPerSample = 16
+        val byteRate = sampleRate * channels * bitsPerSample / 8
+        val blockAlign = channels * bitsPerSample / 8
+        java.io.DataOutputStream(java.io.BufferedOutputStream(java.io.FileOutputStream(file))).use { out ->
+            out.writeBytes("RIFF")
+            out.writeIntLE(36 + pcm.size)
+            out.writeBytes("WAVE")
+            out.writeBytes("fmt ")
+            out.writeIntLE(16)
+            out.writeShortLE(1)
+            out.writeShortLE(channels)
+            out.writeIntLE(sampleRate)
+            out.writeIntLE(byteRate)
+            out.writeShortLE(blockAlign)
+            out.writeShortLE(bitsPerSample)
+            out.writeBytes("data")
+            out.writeIntLE(pcm.size)
+            out.write(pcm)
+        }
     }
 
     /** 回放只读手机本地缓存文件；服务端不保存录音。 */
@@ -132,7 +216,12 @@ class MainActivity : ComponentActivity() {
         lastRecordingPath?.let { java.io.File(it).exists() } == true
 
     override fun onDestroy() {
-        recorder?.runCatching { stop() }; recorder?.release(); recorder = null
+        recordingActive = false
+        audioRecord?.runCatching { stop() }
+        audioRecord?.release()
+        audioRecord = null
+        recordingThread?.interrupt()
+        recordingThread = null
         playback?.runCatching { release() }; playback = null
         super.onDestroy()
     }
@@ -161,6 +250,18 @@ class MainActivity : ComponentActivity() {
             }
         }
     }
+}
+
+private fun java.io.DataOutputStream.writeIntLE(value: Int) {
+    write(value and 0xFF)
+    write(value ushr 8 and 0xFF)
+    write(value ushr 16 and 0xFF)
+    write(value ushr 24 and 0xFF)
+}
+
+private fun java.io.DataOutputStream.writeShortLE(value: Int) {
+    write(value and 0xFF)
+    write(value ushr 8 and 0xFF)
 }
 
 private data class Tile(
@@ -850,7 +951,7 @@ private fun GrowthApp(
         val reservationId = reservation.optString("reservationId")
         try {
             val body = JSONObject()
-                .put("audioRef", "data:audio/mp4;base64,$encoded")
+                .put("audioRef", "data:audio/wav;base64,$encoded")
                 .put("targetText", target)
                 .put("granularity", "word")
                 .put("attemptIndex", attemptIndex)
@@ -2499,23 +2600,30 @@ private fun HoldToSpeakButton(
 ) {
     var pressed by remember { mutableStateOf(false) }
     val active = pressed || recording
+    // 手势块只在进入组合时安装一次。enabled 变化不能再作为 pointerInput 的 key：
+    // 录音开始后页面重组、按钮变色或父级状态变化都会让 pointerInput 重启，
+    // 正在按住的触摸被取消，表现就是“按着按着自己松开”。
+    val enabledState = rememberUpdatedState(enabled)
+    val onPressState = rememberUpdatedState(onPress)
+    val onReleaseState = rememberUpdatedState(onRelease)
     Box(
         Modifier
             .fillMaxWidth()
             .height(64.dp)
             .clip(GrowthShapes.Button)
             .background(if (active) GrowthColors.Primary.copy(alpha = 0.78f) else GrowthColors.Primary)
-            .pointerInput(enabled) {
-                if (!enabled) return@pointerInput
-                detectTapGestures(
-                    onPress = {
-                        pressed = true
-                        onPress()
-                        tryAwaitRelease()
-                        pressed = false
-                        onRelease()
-                    },
-                )
+            .pointerInput(Unit) {
+                awaitEachGesture {
+                    val down = awaitFirstDown(requireUnconsumed = false)
+                    if (!enabledState.value) return@awaitEachGesture
+                    down.consume()
+                    pressed = true
+                    onPressState.value()
+                    // 一直等到手指抬起或系统取消；不因重组提前结束。
+                    waitForUpOrCancellation()
+                    pressed = false
+                    onReleaseState.value()
+                }
             },
         contentAlignment = Alignment.Center,
     ) {

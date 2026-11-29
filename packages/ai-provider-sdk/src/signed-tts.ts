@@ -25,6 +25,7 @@ import {
   type HttpServiceOptions,
 } from './http';
 import { audioFingerprint } from './audio-fingerprint';
+import { resolvePrimaryLanguage } from './language-speed';
 
 /** 签名型协议特有的配置项，全部由 .env 注入。 */
 export interface SignedTtsOptions extends HttpServiceOptions {
@@ -206,6 +207,9 @@ export class SignedJsonTtsAdapter implements TtsAdapter {
       throw new Error(`adapter ${this.alias} 不支持的模型类型 ${modelType}`);
     }
     const audioField = this.options.audioField ?? 'Audio';
+    // 纯英文必须用英文主语言，否则供应商会把 I'll / they're / it's
+    // 从撇号处切开，读成“先读前半段、再读撇号后面”。配置值只用于中英混排。
+    const primaryLanguage = resolvePrimaryLanguage(request.text, this.options.primaryLanguage);
     const started = Date.now();
 
     const payload = {
@@ -220,7 +224,7 @@ export class SignedJsonTtsAdapter implements TtsAdapter {
       SampleRate: this.options.sampleRate ?? 16000,
       Speed: speed,
       Volume: this.options.volume ?? 0,
-      PrimaryLanguage: this.options.primaryLanguage ?? 2,
+      PrimaryLanguage: primaryLanguage,
       ProjectId: 0,
       ModelType: modelType,
     };
@@ -299,7 +303,7 @@ export class SignedJsonTtsAdapter implements TtsAdapter {
         this.options.region ?? '',
         baseUrl,
         this.options.sampleRate ?? 16000,
-        this.options.primaryLanguage ?? 2,
+        primaryLanguage,
         this.options.volume ?? 0,
         this.options.modelType ?? 1,
         JSON.stringify(this.options.extraBody ?? {}),

@@ -1,7 +1,9 @@
 package com.alg.languagegrowth
 
 import androidx.compose.foundation.background
-import androidx.compose.foundation.gestures.detectTapGestures
+import androidx.compose.foundation.gestures.awaitEachGesture
+import androidx.compose.foundation.gestures.awaitFirstDown
+import androidx.compose.foundation.gestures.waitForUpOrCancellation
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -18,6 +20,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -1072,23 +1075,28 @@ private fun LessonHoldButton(
 ) {
     var pressed by remember { mutableStateOf(false) }
     val active = pressed || recording
+    // 与主课堂一致：手势只安装一次，enabled 通过最新值读取，
+    // 避免录音开始后的重组取消正在按住的手势。
+    val enabledState = rememberUpdatedState(enabled)
+    val onPressState = rememberUpdatedState(onPress)
+    val onReleaseState = rememberUpdatedState(onRelease)
     Box(
         Modifier
             .fillMaxWidth()
             .height(64.dp)
             .clip(GrowthShapes.Button)
             .background(if (active) GrowthColors.Primary.copy(alpha = 0.78f) else GrowthColors.Primary)
-            .pointerInput(enabled) {
-                if (!enabled) return@pointerInput
-                detectTapGestures(
-                    onPress = {
-                        pressed = true
-                        onPress()
-                        tryAwaitRelease()
-                        pressed = false
-                        onRelease()
-                    },
-                )
+            .pointerInput(Unit) {
+                awaitEachGesture {
+                    val down = awaitFirstDown(requireUnconsumed = false)
+                    if (!enabledState.value) return@awaitEachGesture
+                    down.consume()
+                    pressed = true
+                    onPressState.value()
+                    waitForUpOrCancellation()
+                    pressed = false
+                    onReleaseState.value()
+                }
             },
         contentAlignment = Alignment.Center,
     ) {

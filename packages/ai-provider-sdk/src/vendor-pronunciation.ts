@@ -248,6 +248,142 @@ export class ChivoxPronunciationAdapter implements PronunciationAdapter {
   }
 }
 
+/**
+ * 腾讯 SOE 的 result 是「非严格 JSON」字符串（键没有引号），而且
+ * SuggestedScore 可能是负数、句级 PronAccuracy 可能为 -1。
+ * 直接把第一个 SuggestedScore 当成总分，会把读得标准的孩子判成 0 分。
+ *
+ * 这里按 Words 逐个取词级 PronAccuracy：单词模式取该词，句子模式取有效词均值；
+ * 只有完全没有词级结果时才退回句级 PronAccuracy。
+ */
+export interface SoeWordScore {
+  text: string;
+  score: number;
+  detail: string | null;
+  phonemes: Array<{ text: string; score: number; detail: string | null }>;
+}
+
+export interface SoeParsedScore {
+  total: number;
+  words: SoeWordScore[];
+}
+
+export function parseTencentSoeResult(result: unknown): SoeParsedScore {
+  const text = typeof result === 'string' ? result : JSON.stringify(result ?? {});
+  const wordsBlock = sliceArrayValue(text, 'Words');
+  const wordBlocks = wordsBlock ? splitTopLevelObjects(wordsBlock) : [];
+  const words: SoeWordScore[] = [];
+  for (const block of wordBlocks) {
+    const word = firstMatch(block, /(?:^|[,{\s])Word:([^,}\]]*)/);
+    const scoreText = firstMatch(block, /PronAccuracy:(-?\d+(?:\.\d+)?)/, 1);
+    const score = normalizeScore(scoreText);
+    const tag = firstMatch(block, /(?:^|[,{\s])Tag:(-?\d+)/, 1);
+    const phonesBlock = sliceArrayValue(block, 'PhoneInfo');
+    const phonemes = (phonesBlock ? splitTopLevelObjects(phonesBlock) : []).map((phone) => {
+      const phoneText = firstMatch(phone, /(?:^|[,{\s])Phone:([^,}\]]*)/) || '';
+      const phoneScore = normalizeScore(firstMatch(phone, /PronAccuracy:(-?\d+(?:\.\d+)?)/, 1));
+      const phoneTag = firstMatch(phone, /(?:^|[,{\s])Tag:(-?\d+)/, 1);
+      return {
+        text: phoneText.replace(/^["']|["']$/g, ''),
+        score: phoneScore ?? 0,
+        detail: phoneTag && phoneTag !== '0' ? `tag=${phoneTag}` : null,
+      };
+    }).filter((phone) => phone.text.length > 0);
+    words.push({
+      text: (word ?? '').replace(/^["']|["']$/g, ''),
+      score: score ?? 0,
+      detail: tag && tag !== '0' ? `tag=${tag}` : null,
+      phonemes,
+    });
+  }
+
+  const wordScores = words.map((word) => word.score).filter((value) => value > 0);
+  const beforeWords = wordsBlock ? text.slice(0, text.indexOf('Words:')) : text;
+  const sentenceAccuracy = normalizeScore(firstMatch(beforeWords, /PronAccuracy:(-?\d+(?:\.\d+)?)/, 1));
+  const completion = normalizeScore(firstMatch(text, /PronCompletion:(-?\d+(?:\.\d+)?)/, 1));
+  const suggested = normalizeScore(firstMatch(text, /SuggestedScore:(-?\d+(?:\.\d+)?)/, 1));
+
+  let total: number;
+  if (wordScores.length) {
+    total = wordScores.reduce((sum, value) => sum + value, 0) / wordScores.length;
+  } else if (sentenceAccuracy !== null) {
+    total = sentenceAccuracy;
+  } else if (suggested !== null && suggested >= 0) {
+    total = suggested;
+  } else if ((completion ?? 0) <= 0.001) {
+    // 没有有效词级结果、完成度也为 0：孩子没有开口，0 分是真实结果。
+    total = 0;
+  } else {
+    throw new Error('腾讯 SOE 未返回有效评分');
+  }
+  return { total: Math.max(0, Math.min(100, Math.round(total * 10) / 10)), words };
+}
+
+function firstMatch(text: string, pattern: RegExp, group = 1): string | null {
+  const match = pattern.exec(text);
+  return match?.[group] ?? null;
+}
+
+function normalizeScore(value: string | null): number | null {
+  if (value === null || value.trim() === '') return null;
+  const number = Number(value);
+  if (!Number.isFinite(number) || number < 0 || number > 100) return null;
+  return number;
+}
+
+/** 取 `Key:[...]` 的数组内容，正确处理嵌套数组与对象。 */
+function sliceArrayValue(text: string, key: string): string | null {
+  const keyAt = text.indexOf(`${key}:[`);
+  if (keyAt < 0) return null;
+  const start = text.indexOf('[', keyAt);
+  if (start < 0) return null;
+  let depth = 0;
+  for (let index = start; index < text.length; index += 1) {
+    const char = text[index];
+    if (char === '[') depth += 1;
+    else if (char === ']') {
+      depth -= 1;
+      if (depth === 0) return text.slice(start + 1, index);
+    }
+  }
+  return null;
+}
+
+/** 把一个数组内容按顶层 `{...}` 切开，保留嵌套对象。 */
+function splitTopLevelObjects(text: string): string[] {
+  const blocks: string[] = [];
+  let depth = 0;
+  let start = -1;
+  for (let index = 0; index < text.length; index += 1) {
+    const char = text[index];
+    if (char === '{') {
+      if (depth === 0) start = index + 1;
+      depth += 1;
+    } else if (char === '}') {
+      depth -= 1;
+      if (depth === 0 && start >= 0) {
+        blocks.push(text.slice(start, index));
+        start = -1;
+      }
+    }
+  }
+  return blocks;
+}
+
+/**
+ * SOE 只接受 PCM(0) / WAV(1) / MP3(2) / Speex(4)。
+ * m4a/aac 不在支持列表里，必须明确报错，不能伪装成 PCM 上传。
+ */
+function soeVoiceFormat(audio: { fileName: string; mime: string }): string {
+  const fileName = audio.fileName.toLowerCase();
+  const mime = audio.mime.toLowerCase();
+  if (fileName.endsWith('.wav') || mime.includes('wav')) return '1';
+  if (fileName.endsWith('.mp3') || mime.includes('mpeg') || mime.includes('mp3')) return '2';
+  if (fileName.endsWith('.pcm') || mime.includes('pcm')) return '0';
+  if (fileName.endsWith('.spx') || mime.includes('speex')) return '4';
+  throw new Error('腾讯 SOE 不支持 m4a/aac 录音，请上传 16k 单声道 WAV 或 PCM 音频');
+}
+
 export class TencentSoeAdapter implements PronunciationAdapter {
   readonly alias: string;
   readonly serviceKind = 'pronunciation' as const;
@@ -267,8 +403,14 @@ export class TencentSoeAdapter implements PronunciationAdapter {
     const secretKey = this.config.credentials.secretKey ?? '';
     if (!appId || !secretId || !secretKey) throw new Error('腾讯 SOE 需要 AppID、SecretID 和 SecretKey');
     const now = Math.floor(Date.now() / 1000);
+    // eval_mode 由「目标文本是不是一个词」决定，而不是由返回粒度决定。
+    // 客户端统一用 granularity=word 请求时，句子也会被错当成词模式，
+    // 供应商只评第一个词，后面的词全部漏评。
+    const targetWords = request.targetText.trim().split(/\s+/).filter(Boolean);
+    const evalMode = targetWords.length <= 1 ? '0' : '1';
+    const voiceFormat = soeVoiceFormat(audio);
     const params: Record<string, string> = {
-      eval_mode: request.granularity === 'word' ? '0' : '1',
+      eval_mode: evalMode,
       expired: String(now + 3600),
       nonce: String(Math.floor(Math.random() * 1_000_000_000)),
       ref_text: request.targetText,
@@ -278,7 +420,7 @@ export class TencentSoeAdapter implements PronunciationAdapter {
       sentence_info_enabled: '1',
       server_engine_type: (request.language ?? 'en-US').toLowerCase().startsWith('zh') ? '16k_zh' : '16k_en',
       timestamp: String(now),
-      voice_format: audio.fileName.toLowerCase().endsWith('.mp3') ? '2' : audio.fileName.toLowerCase().endsWith('.wav') ? '1' : '0',
+      voice_format: voiceFormat,
       voice_id: randomUUID(),
       text_mode: '0',
     };
@@ -291,21 +433,32 @@ export class TencentSoeAdapter implements PronunciationAdapter {
     query.set('signature', signature);
     const url = `${endpoint.protocol}//${path}?${query.toString()}`;
     const result = await tencentSocketCall(url, audio.bytes, request.timeoutMs ?? 20000);
-    const resultText = typeof result.result === 'string' ? result.result : JSON.stringify(result.result ?? {});
-    const scoreMatch = /(?:SuggestedScore|PronAccuracy)["']?\s*:\s*["']?(-?\d+(?:\.\d+)?)/.exec(resultText);
-    const total = score(scoreMatch?.[1] ?? 0);
-    const phonemes: Array<{ text: string; score: number; detail: string | null }> = [];
-    const phonePattern = /(?:PhoneInfo|Phones?)["']?\s*:\s*\[([\s\S]*?)\]/gi;
-    for (const match of resultText.matchAll(phonePattern)) {
-      const entries = match[1]!.match(/\{[^{}]*\}/g) ?? [];
-      for (const entry of entries) {
-        const phone = /(?:Phone|ReferencePhone|phone)["']?\s*:\s*["']?([^,}\s"']+)/i.exec(entry)?.[1];
-        const phoneScore = /(?:PronAccuracy|Score)["']?\s*:\s*["']?(-?\d+(?:\.\d+)?)/i.exec(entry)?.[1];
-        const tag = /(?:Tag|MatchTag|ErrorType)["']?\s*:\s*["']?([^,}\s"']+)/i.exec(entry)?.[1];
-        if (phone) phonemes.push({ text: phone.replace(/^['"]|['"]$/g, ''), score: score(phoneScore ?? (tag && tag !== '0' ? 0 : total)), detail: tag && tag !== '0' ? tag : null });
+    const parsed = parseTencentSoeResult(result.result);
+    const total = parsed.total;
+    const units: PronunciationResponse['units'] = [];
+    for (const word of parsed.words) {
+      if (!word.text) continue;
+      // 目标文本只有一个词时，词级结果就是最细粒度；句子模式优先给音素。
+      if (request.granularity === 'phoneme' && word.phonemes.length) {
+        for (const phone of word.phonemes) {
+          units.push({
+            text: phone.text,
+            kind: 'phoneme',
+            score: phone.score,
+            correct: phone.score >= 60,
+            detail: phone.detail,
+          });
+        }
+      } else {
+        units.push({
+          text: word.text,
+          kind: 'word',
+          score: word.score,
+          correct: word.score >= 60,
+          detail: word.detail,
+        });
       }
     }
-    const units: PronunciationResponse['units'] = phonemes.map((phone) => ({ text: phone.text, kind: 'phoneme', score: phone.score, correct: phone.score >= 60, detail: phone.detail }));
     return { score: total, passed: total >= 60, units, latencyMs: Date.now() - started, providerAlias: this.alias, modelAlias: this.config.modelAlias ?? 'soe' };
   }
 }

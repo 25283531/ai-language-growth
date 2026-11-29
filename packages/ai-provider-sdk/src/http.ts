@@ -296,10 +296,23 @@ export async function loadAudio(
   if (audioRef.startsWith('data:')) {
     const match = /^data:([^;]+);base64,(.*)$/s.exec(audioRef);
     if (!match?.[1] || !match[2]) throw new Error('data URI 音频格式不合法');
+    const mime = match[1].toLowerCase();
+    // 文件名必须如实反映容器格式：发音评测适配器会用扩展名选择
+    // voice_format。以前一律写成 audio.wav，会把 Android 的 m4a 音频
+    // 当成 WAV 上传，供应商解码失败后返回 0 分或错误分数。
+    const extension = mime.includes('wav')
+      ? 'wav'
+      : mime.includes('mpeg') || mime.includes('mp3')
+        ? 'mp3'
+        : mime.includes('mp4') || mime.includes('m4a') || mime.includes('aac')
+          ? 'm4a'
+          : mime.includes('ogg') || mime.includes('opus')
+            ? 'ogg'
+            : 'wav';
     return {
       bytes: Buffer.from(match[2], 'base64'),
-      fileName: 'audio.wav',
-      mime: match[1],
+      fileName: `audio.${extension}`,
+      mime,
     };
   }
 

@@ -7,6 +7,7 @@ import { loadAudio, resolveAudioDir, resolveAudioUrlPrefix } from './http';
 import { audioFingerprint } from './audio-fingerprint';
 import {
   resolveEffectiveTeacherSpeed,
+  resolvePrimaryLanguage,
   splitByLanguage,
   type SpeechSegment,
 } from './language-speed';
@@ -124,7 +125,9 @@ export class TencentCloudTtsAdapter implements TtsAdapter {
     const codec = String(this.config.options?.codec ?? 'mp3');
     const voiceType = Number(this.config.options?.voiceType ?? 101001);
     const sampleRate = Number(this.config.options?.sampleRate ?? 16000);
-    const primaryLanguage = Number(this.config.options?.primaryLanguage ?? 1);
+    const configuredPrimaryLanguage = Number(this.config.options?.primaryLanguage ?? 1);
+    // 纯英文用英文主语言，避免英文缩写被中文分词器从撇号处切开。
+    const primaryLanguage = resolvePrimaryLanguage(request.text, configuredPrimaryLanguage);
     const volume = Number(this.config.options?.volume ?? 0);
     // 语速口径统一：纯英文按档变速，混排固定 0.8，纯中文自然语速。切段只用于选音色。
     const effective = resolveEffectiveTeacherSpeed(request.text, request.voice.teacherSpeed ?? 1);
@@ -156,7 +159,7 @@ export class TencentCloudTtsAdapter implements TtsAdapter {
       speed: speedValue,
       voice: voiceType,
       modelAlias: this.config.modelAlias ?? '',
-      extra: [codec, sampleRate, primaryLanguage, volume, request.voiceIdentity, this.config.baseUrl, 'lang-speed-v1'],
+      extra: [codec, sampleRate, primaryLanguage, volume, request.voiceIdentity, this.config.baseUrl, 'lang-speed-v2'],
     });
     const dir = resolveAudioDir();
     mkdirSync(dir, { recursive: true });

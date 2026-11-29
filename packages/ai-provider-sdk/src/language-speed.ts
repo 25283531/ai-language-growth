@@ -35,6 +35,31 @@ export function renderSpeedForTier(teacherSpeed: number): number {
 export type SpeechLanguage = 'zh' | 'en';
 
 /**
+ * 选择 TTS 的主语言。
+ *
+ * 供应商的 PrimaryLanguage 是「整次合成」的全局参数，不是逐字识别。
+ * 教学文本经常是「中文讲解 + 英文单词/例句」，如果固定按中文合成，
+ * 英文缩写（I'll / they're / it's）会被中文分词器从撇号处切开，
+ * 听起来就是先读前半段、再单独读撇号后面的部分。
+ *
+ * 因此：
+ *  - 纯英文（有拉丁字母、没有汉字）→ 英文；
+ *  - 纯中文（有汉字、没有拉丁字母）→ 中文；
+ *  - 中英混排 → 沿用配置值，由适配器按段切分处理。
+ */
+export function resolvePrimaryLanguage(text: string, configured?: number): number {
+  const body = (text ?? '').trim();
+  if (!body) return configured ?? 1;
+  // 主语言只看汉字，不看中文标点：英文句子里出现全角逗号/句号
+  // 仍然应该按英文合成，否则缩写还是会被中文分词器切开。
+  const hasHan = HAN.test(body);
+  const hasLatin = LATIN.test(body);
+  if (hasLatin && !hasHan) return 2;
+  if (hasHan && !hasLatin) return 1;
+  return configured ?? 1;
+}
+
+/**
  * 中英混排句子的固定语速。
  *
  * 产品口径（2026-11-17）：混排句子不是让孩子跟读的内容（跟读项是纯英文单词/例句），
@@ -79,6 +104,7 @@ export interface SpeechSegment {
 }
 
 const CJK = /[\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff\u3000-\u303f\uff00-\uffef]/u;
+const HAN = /[\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff]/u;
 const LATIN = /[A-Za-z]/;
 
 /** 一个字符属于哪一侧；标点跟着前一个有效字符走，避免把句读切散。 */
