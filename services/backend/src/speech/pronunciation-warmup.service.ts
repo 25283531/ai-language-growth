@@ -54,27 +54,37 @@ export class PronunciationWarmupService {
 
   private async warm(reason: string): Promise<void> {
     // 只取已就绪的公开课程句子；不碰 uploads/ 的儿童录音。
-    const clip = await this.prisma.curriculum_audio_clips.findFirst({
+    // 生产数据里 durationMs 可能全部为空，不能用它做过滤或排序；
+    // 取最近生成的一批，再从中挑文本最短的句子，避免选到长段落。
+    const clips = await this.prisma.curriculum_audio_clips.findMany({
       where: {
         kind: 'sentence',
         status: 'ready',
         speedTier: 'normal',
         audioRef: { not: null },
         text: { not: '' },
-        // 避免选到尚未写入时长的占位片段。
-        durationMs: { gt: 0 },
       },
       select: { text: true, audioRef: true },
-      orderBy: [{ durationMs: 'asc' }, { createdAt: 'asc' }],
+      orderBy: { createdAt: 'desc' },
+      take: 50,
     });
-    if (!clip?.audioRef) return;
+    const clip = clips
+      .filter((candidate) => candidate.audioRef)
+      .sort((left, right) => left.text.length - right.text.length)[0];
+    if (!clip?.audioRef) {
+      this.logger.warn('发音评测预热跳过：没有可用的公开课程句子');
+      return;
+    }
 
     const decision = await this.router.route({
       serviceKind: 'pronunciation',
       taskRoute: 'pronunciation.phoneme',
     });
     // 预算熔断或 Mock 模式不调用付费供应商。
-    if (decision.level === 'L0' || decision.providerAlias.startsWith('mock_')) return;
+    if (decision.level === 'L0' || decision.providerAlias.startsWith('mock_')) {
+      this.logger.log(`发音评测预热跳过：Router 选择 ${decision.level}/${decision.providerAlias}`);
+      return;
+    }
 
     const result = await this.gateway.warmPronunciation(
       {

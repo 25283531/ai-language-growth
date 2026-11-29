@@ -25,7 +25,10 @@ function makeService(options: {
   const calls: Array<{ request: Record<string, unknown>; decision: unknown }> = [];
   const prisma = {
     curriculum_audio_clips: {
-      findFirst: async () => (options.clip === undefined ? clip : options.clip),
+      findMany: async () => {
+        if (options.clip === undefined) return [clip];
+        return options.clip ? [options.clip] : [];
+      },
     },
   };
   const router = {
