@@ -8,9 +8,11 @@ import android.provider.Settings
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
@@ -21,6 +23,7 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.unit.dp
 import androidx.core.content.FileProvider
 import kotlinx.coroutines.Dispatchers
@@ -275,28 +278,23 @@ object AppUpdateChannel {
 
 /**
  * 更新弹窗覆盖在完整 App 之上。检查失败静默忽略；下载和安装只在用户确认后发生。
+ * 自动检查和“我”页的手动检查共用同一个弹窗，避免两套下载/校验逻辑漂移。
  */
 @Composable
-fun AppUpdateGate(activity: MainActivity, content: @Composable () -> Unit) {
+fun AppUpdateDialog(
+    activity: MainActivity,
+    info: AppUpdateChannel.UpdateInfo,
+    onDismiss: () -> Unit,
+) {
     val scope = rememberCoroutineScope()
-    var update by remember { mutableStateOf<AppUpdateChannel.UpdateInfo?>(null) }
     var downloading by remember { mutableStateOf(false) }
     var progress by remember { mutableStateOf(0f) }
     var error by remember { mutableStateOf<String?>(null) }
-    val currentVersion = remember { AppUpdateChannel.installedVersion(activity) }
+    val currentVersion = remember(activity) { AppUpdateChannel.installedVersion(activity) }
 
-    LaunchedEffect(Unit) {
-        update = runCatching { AppUpdateChannel.check(activity) }.getOrNull()
-    }
-
-    androidx.compose.foundation.layout.Box(modifier = Modifier.fillMaxSize()) {
-        content()
-    }
-
-    val info = update ?: return
     AlertDialog(
         onDismissRequest = {
-            if (!info.force && !downloading) update = null
+            if (!info.force && !downloading) onDismiss()
         },
         title = { Text("发现新版本 ${info.versionName}") },
         text = {
@@ -338,7 +336,7 @@ fun AppUpdateGate(activity: MainActivity, content: @Composable () -> Unit) {
                         }.onSuccess { file ->
                             downloading = false
                             runCatching { AppUpdateChannel.install(activity, file) }
-                                .onSuccess { update = null }
+                                .onSuccess { onDismiss() }
                                 .onFailure { error = "无法打开安装器，请稍后重试。" }
                         }.onFailure {
                             downloading = false
@@ -352,10 +350,88 @@ fun AppUpdateGate(activity: MainActivity, content: @Composable () -> Unit) {
         },
         dismissButton = {
             if (!info.force) {
-                TextButton(enabled = !downloading, onClick = { update = null }) {
+                TextButton(enabled = !downloading, onClick = onDismiss) {
                     Text("稍后")
                 }
             }
         },
     )
+}
+
+@Composable
+fun AppUpdateGate(activity: MainActivity, content: @Composable () -> Unit) {
+    var update by remember { mutableStateOf<AppUpdateChannel.UpdateInfo?>(null) }
+
+    LaunchedEffect(Unit) {
+        update = runCatching { AppUpdateChannel.check(activity) }.getOrNull()
+    }
+
+    androidx.compose.foundation.layout.Box(modifier = Modifier.fillMaxSize()) {
+        content()
+    }
+
+    update?.let { info ->
+        AppUpdateDialog(activity, info) { update = null }
+    }
+}
+
+/**
+ * “我”页常驻的版本与更新入口。
+ * 自动检查只在启动时静默执行；这里让用户随时看到当前版本并主动检查。
+ */
+@Composable
+fun AppUpdateSettingsCard() {
+    val context = LocalContext.current
+    val activity = context as? MainActivity ?: return
+    val scope = rememberCoroutineScope()
+    val currentVersion = remember(activity) { AppUpdateChannel.installedVersion(activity) }
+    var checking by remember { mutableStateOf(false) }
+    var status by remember { mutableStateOf("") }
+    var update by remember { mutableStateOf<AppUpdateChannel.UpdateInfo?>(null) }
+
+    GrowthCard(modifier = Modifier.fillMaxWidth()) {
+        GrowthSectionTitle("版本与更新", "🔄")
+        Text(
+            "当前版本 ${currentVersion.second}（${currentVersion.first}）",
+            style = MaterialTheme.typography.titleMedium,
+            color = GrowthColors.Ink,
+        )
+        Text(
+            "在线检查新版本；下载后会校验 SHA-256，再交给系统安装。",
+            style = MaterialTheme.typography.bodySmall,
+            color = GrowthColors.InkSoft,
+        )
+        GrowthSecondaryButton(
+            text = if (checking) "正在检查…" else "检查更新",
+            onClick = {
+                if (!checking) {
+                    checking = true
+                    status = "正在连接更新服务…"
+                    scope.launch {
+                        runCatching { AppUpdateChannel.check(activity) }
+                            .onSuccess { info ->
+                                checking = false
+                                if (info == null) {
+                                    status = "已是最新版本"
+                                } else {
+                                    status = "发现新版本 ${info.versionName}"
+                                    update = info
+                                }
+                            }
+                            .onFailure {
+                                checking = false
+                                status = it.message ?: "检查失败，请稍后重试"
+                            }
+                    }
+                }
+            },
+            enabled = !checking,
+            emoji = "🔄",
+        )
+        if (status.isNotBlank()) GrowthStatusPill(status)
+    }
+
+    update?.let { info ->
+        AppUpdateDialog(activity, info) { update = null }
+    }
 }

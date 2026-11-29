@@ -3204,6 +3204,8 @@ private fun ProfileScreen(
         GrowthLinkRow("用户协议", "📄", onTerms)
     }
 
+    AppUpdateSettingsCard()
+
     GrowthCard(modifier = Modifier.fillMaxWidth()) {
         GrowthSectionTitle("账户", "👋")
         GrowthLinkRow("退出登录", "🚪", onLogout)
