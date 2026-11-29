@@ -64,6 +64,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.input.pointer.pointerInput
+import android.annotation.SuppressLint
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.SpanStyle
 import androidx.compose.ui.text.buildAnnotatedString
@@ -105,7 +106,11 @@ class MainActivity : ComponentActivity() {
         if (hasAudioPermission()) audioPermissionGranted = true else audioPermissionRequest.launch(Manifest.permission.RECORD_AUDIO)
     }
 
+    // 权限在方法内显式检查；调用点还会先 requestAudioPermission。
+    // 用 SuppressLint 而不是 @RequiresPermission，避免把权限要求传播到整条 Compose 回调链。
+    @SuppressLint("MissingPermission")
     fun startRecording(): String {
+        if (!hasAudioPermission()) error("没有录音权限")
         // 防御重复按下：已经在录就复用当前文件，不另起一条录音线程。
         recordingPath?.let { if (audioRecord != null) return it }
         val sampleRate = 16_000
