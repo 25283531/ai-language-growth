@@ -24,7 +24,7 @@
 
 ## 预热内容与边界
 
-- 只从 `curriculum_audio_clips` 读取 `kind=sentence`、`status=ready`、`speedTier=normal` 的公开课程音频，按 `durationMs` 取较短的一条。
+- 只从 `curriculum_audio_clips` 读取 `kind=sentence`、`status=ready`、`speedTier=normal` 的公开课程音频，从最近生成的一批中挑文本最短的一条。生产数据里 `durationMs` 可能全部为空，不能用于过滤或排序。
 - 绝不读取 `uploads/` 或其他儿童录音；预热不携带任何学习者身份。
 - 不写 `learning_evidence`，不写用户 usage ledger。预热是平台运维动作，不是孩子的学习调用。
 - Router 返回 `L0`（预算熔断）或 Mock 时跳过，不调用付费供应商。
@@ -47,9 +47,10 @@ npx tsx --tsconfig services/backend/tsconfig.json \
   --test services/backend/test/pronunciation-warmup.test.ts
 ```
 
-生产验证时，带认证请求 dashboard 后等待预热完成，再观察第一句跟读耗时；成功日志为
-`发音评测预热完成（app_launch）`。生产 logger 默认只输出 warn/error，若看不到成功日志，
-以实际首句耗时和供应商调用记录为准。
+生产验证时，带认证请求 dashboard 后等待预热完成，再观察第一句跟读耗时。2026-11-29
+部署后实测：触发 dashboard 后首句评测 2,335 ms，紧接着第二次 1,948 ms；修复前未预热时
+为 22,359 ms。成功日志为 `发音评测预热完成（app_launch）`，但生产 logger 默认只输出
+warn/error，看不到成功日志时以实际首句耗时和供应商调用记录为准。
 
 ## 局限
 
